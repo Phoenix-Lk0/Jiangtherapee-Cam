@@ -15,6 +15,9 @@ import android.util.Pair;
 import android.util.Rational;
 import android.util.Size;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -31,6 +34,7 @@ import java.util.List;
 final class VivoHdrBurst implements AutoCloseable {
     private static final int[] EXPOSURE_MARKERS = {0, -100, -200};
     private static final int NR_FRAME_LIMIT = 4;
+    private static final int TEMPORAL_PEDESTAL = 32768;
     final CameraCharacteristics characteristics;
     final int orientation;
     final boolean superRaw;
@@ -71,7 +75,7 @@ final class VivoHdrBurst implements AutoCloseable {
 
     static boolean supports(CameraCharacteristics characteristics, int format, int width, int height) {
         if (width < 256 || height < 256 || width % 2 != 0 || height % 2 != 0) return false;
-        if (format != ImageFormat.RAW_SENSOR && (format != ImageFormat.RAW10 || width % 4 != 0)) return false;
+        if (format != ImageFormat.RAW_SENSOR && (packedBits(format) == 0 || width % 4 != 0)) return false;
         try {
             cfa(characteristics);
             activeArea(characteristics, width, height);
@@ -79,6 +83,10 @@ final class VivoHdrBurst implements AutoCloseable {
         } catch (IOException unavailable) {
             return false;
         }
+    }
+
+    private static int packedBits(int format) {
+        return format == ImageFormat.RAW10 ? 10 : format == ImageFormat.RAW12 ? 12 : 0;
     }
 
     void image(Image image) throws IOException {
@@ -148,7 +156,79 @@ final class VivoHdrBurst implements AutoCloseable {
         }
     }
 
+    Inputs prepareSuperRaw(JSONArray groupsSpec) throws Exception {
+        if (received != frames.length) throw new IOException("HDR RAW 帧组尚未接收完整");
+        Frame first = frames[0];
+        Rect area = activeArea(characteristics, first.width, first.height);
+        String sensorCfa = cfa(characteristics);
+        StringBuilder cfa = new StringBuilder(4);
+        for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++)
+            cfa.append(sensorCfa.charAt(((y + area.top) & 1) * 2 + ((x + area.left) & 1)));
+        int[] clarity = new int[frames.length];
+        for (int i = 0; i < frames.length; i++) {
+            Frame frame = frames[i];
+            if (frame.width != first.width || frame.height != first.height || frame.format != first.format)
+                throw new IOException("HDR RAW 帧几何发生变化");
+            if (markers[i] != 0) continue;
+            int bits = 32 - Integer.numberOfLeadingZeros(white(characteristics, results[i], frame.format));
+            clarity[i] = VivoHdrReference.clarity(frame.packed(), packedBits(frame.format),
+                    frame.rowBytes, frame.width, frame.height, bits, VivoHdrReference.greenPhase(sensorCfa));
+        }
+        int reference = VivoHdrReference.ordinaryEv0(markers, clarity);
+        if (reference < 0) reference = firstWithMarker(0);
+        if (reference < 0) throw new IOException("HDR 拍摄计划缺少基准曝光");
+        double baseExposure = exposure(results[reference]);
+        ArrayList<File> files = new ArrayList<>(3);
+        int[] counts = new int[3], captured = new int[3], representatives = new int[3];
+        float[] exposures = new float[3], seconds = new float[3];
+        for (int marker : EXPOSURE_MARKERS) {
+            int selected = marker == 0 ? reference : firstWithMarker(marker);
+            if (selected < 0) continue;
+            int group = files.size();
+            float ratio = (float) (exposure(results[selected]) / baseExposure);
+            // Quantized shutter/gain can make adjacent requested EVs identical.
+            if (group > 0 && (ratio < 1f / 128 || ratio >= exposures[group - 1] * .99f)) continue;
+            CaptureResult anchor = results[selected];
+            int iso = anchor.get(CaptureResult.SENSOR_SENSITIVITY);
+            long timeNs = anchor.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            JSONArray paths = new JSONArray(), wb = new JSONArray(), indices = new JSONArray();
+            for (int order = -1; order < frames.length; order++) {
+                int i = order < 0 ? selected : order;
+                if ((order >= 0 && i == selected) || markers[i] != marker) continue;
+                captured[group]++;
+                CaptureResult actual = results[i];
+                long actualNs = actual.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                int actualIso = actual.get(CaptureResult.SENSOR_SENSITIVITY);
+                if (actualNs != timeNs || actualIso != iso) continue;
+                Frame frame = frames[i];
+                String name = "temporal-" + i + ".u16";
+                frame.normalize(new File(job, name), area, black(characteristics, actual),
+                        white(characteristics, actual, frame.format), TEMPORAL_PEDESTAL, 0);
+                paths.put(name);
+                wb.put(new JSONArray(whiteBalance(actual)));
+                indices.put(i);
+            }
+            groupsSpec.put(new JSONObject().put("frames", paths).put("indices", indices)
+                    .put("whiteBalance", wb).put("iso", iso).put("exposureNs", timeNs));
+            files.add(new File(job, "superraw-" + group + ".u16"));
+            counts[group] = 1;
+            representatives[group] = selected;
+            exposures[group] = ratio;
+            seconds[group] = timeNs * 1e-9f;
+        }
+        int size = files.size();
+        return new Inputs(files.toArray(new File[0]), Arrays.copyOf(counts, size), Arrays.copyOf(captured, size),
+                Arrays.copyOf(representatives, size), Arrays.copyOf(exposures, size), Arrays.copyOf(seconds, size),
+                null, null, whiteBalance(results[reference]), reference, area.width(), area.height(), cfa.toString(), clarity);
+    }
+
+    private int firstWithMarker(int marker) {
+        for (int i = 0; i < markers.length; i++) if (markers[i] == marker) return i;
+        return -1;
+    }
+
     Inputs prepare() throws IOException {
+        if (superRaw) throw new IllegalStateException("SuperRAW uses temporal preparation");
         if (received != frames.length) throw new IOException("HDR RAW 帧组尚未接收完整");
         ArrayList<File> files = new ArrayList<>();
         int[] counts = new int[3], capturedCounts = new int[3];
@@ -178,12 +258,12 @@ final class VivoHdrBurst implements AutoCloseable {
                 if (markers[i] != 0) continue;
                 Frame frame = frames[i];
                 int bits = 32 - Integer.numberOfLeadingZeros(white(characteristics, results[i], frame.format));
-                clarity[i] = VivoHdrReference.clarity(frame.packed(), frame.format == ImageFormat.RAW10,
+                clarity[i] = VivoHdrReference.clarity(frame.packed(), packedBits(frame.format),
                         frame.rowBytes, frame.width, frame.height, bits, phase);
             }
             selectedEv0 = VivoHdrReference.ordinaryEv0(markers, clarity);
         }
-        int inputLimit = night ? VivoNight.FRAME_COUNT : superRaw ? 1 : NR_FRAME_LIMIT;
+        int inputLimit = night ? VivoNight.FRAME_COUNT : NR_FRAME_LIMIT;
         for (int marker : EXPOSURE_MARKERS) {
             int count = 0;
             double groupExposure = 0, groupShot = 0, groupRead = 0;
@@ -240,8 +320,8 @@ final class VivoHdrBurst implements AutoCloseable {
         Frame frame = frames[index];
         try (DngCreator dng = new DngCreator(characteristics, results[index])) {
             dng.setOrientation(orientation);
-            dng.setDescription("JCam original Camera2 HDR bracket");
-            dng.writeByteBuffer(output, new Size(frame.width, frame.height), frame.unpacked(), 0);
+            dng.setDescription("JCam 10.1 original Camera2 HDR bracket");
+            DngGuard.writeByteBuffer(dng,output, new Size(frame.width, frame.height), frame.unpacked(), 0);
         }
     }
 
@@ -254,11 +334,14 @@ final class VivoHdrBurst implements AutoCloseable {
     static Rect activeArea(CameraCharacteristics characteristics, int width, int height) throws IOException {
         Rect active = characteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
         if (active == null) active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        return activeArea(active, characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE), width, height);
+    }
+
+    static Rect activeArea(Rect active, Size sensor, int width, int height) throws IOException {
         if (active != null) {
             if (active.width() == width && active.height() == height
                     && (active.left & 1) == 0 && (active.top & 1) == 0)
                 return new Rect(0, 0, width, height);
-            Size sensor = characteristics.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE);
             if (sensor != null && sensor.getWidth() == width && sensor.getHeight() == height
                     && active.left >= 0 && active.top >= 0 && active.right <= width && active.bottom <= height
                     && active.width() >= 256 && active.height() >= 256
@@ -283,7 +366,8 @@ final class VivoHdrBurst implements AutoCloseable {
     static int white(CameraCharacteristics characteristics, CaptureResult result, int format) throws IOException {
         Integer white = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL);
         if (white == null) white = characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
-        if (white == null || white <= 0 || white > (format == ImageFormat.RAW10 ? 1023 : 65535))
+        int bits = packedBits(format);
+        if (white == null || white <= 0 || white >= (1 << (bits == 0 ? 16 : bits)))
             throw new IOException("HDR RAW 白电平无效");
         return white;
     }
@@ -324,11 +408,12 @@ final class VivoHdrBurst implements AutoCloseable {
             width = image.getWidth();
             height = image.getHeight();
             format = image.getFormat();
-            rowBytes = format == ImageFormat.RAW10 ? width / 4 * 5 : width * 2;
+            int bits = packedBits(format);
+            rowBytes = bits == 0 ? width * 2 : width * bits / 8;
             Image.Plane plane = image.getPlanes()[0];
             int stride = plane.getRowStride();
             ByteBuffer source = plane.getBuffer().slice();
-            if ((format != ImageFormat.RAW10 && format != ImageFormat.RAW_SENSOR)
+            if ((bits == 0 && format != ImageFormat.RAW_SENSOR)
                     || stride < rowBytes || (long) (height - 1) * stride + rowBytes > source.remaining()
                     || (format == ImageFormat.RAW_SENSOR && plane.getPixelStride() != 2))
                 throw new IOException("HDR RAW 行格式不完整");
@@ -359,7 +444,8 @@ final class VivoHdrBurst implements AutoCloseable {
 
         ByteBuffer unpacked() throws IOException {
             ByteBuffer source = packed();
-            return format == ImageFormat.RAW10 ? RawStore.unpackRaw10(source, width, height, rowBytes) : source;
+            int bits = packedBits(format);
+            return bits == 0 ? source : RawStore.unpackPacked(source, width, height, rowBytes, bits);
         }
 
         void normalize(File target, Rect area, float[] black, int white, int pedestal, int bayerFlip) throws IOException {
@@ -368,8 +454,15 @@ final class VivoHdrBurst implements AutoCloseable {
                 if (!Float.isFinite(black[phase]) || black[phase] < 0 || black[phase] >= white)
                     throw new IOException("HDR RAW 黑白电平不一致");
                 for (int value = 0; value <= white; value++) {
-                    lut[phase][value] = (short) (pedestal + Math.round(Math.max(0f, (value - black[phase])
-                            / (white - black[phase])) * (VivoAihdr.WHITE_LEVEL - pedestal)));
+                    float signal = (value - black[phase]) / (white - black[phase]);
+                    if (pedestal == TEMPORAL_PEDESTAL) {
+                        // Preserve below-black samples for pair variance and reserve zero for clipped samples.
+                        lut[phase][value] = (short) (value == 0 ? 0 : Math.max(1,
+                                pedestal + Math.round(signal * VivoAihdr.WHITE_LEVEL)));
+                    } else {
+                        lut[phase][value] = (short) (pedestal + Math.round(Math.max(0f, signal)
+                                * (VivoAihdr.WHITE_LEVEL - pedestal)));
+                    }
                 }
             }
             ByteBuffer input = packed();
@@ -378,15 +471,19 @@ final class VivoHdrBurst implements AutoCloseable {
             int yStep = (bayerFlip & 2) == 0 ? 1 : -1;
             int xStart = xStep > 0 ? area.left : area.right - 1;
             int yStart = yStep > 0 ? area.top : area.bottom - 1;
+            int lowBits = Math.max(0, packedBits(format) - 8);
+            int groupSize = lowBits > 0 ? 8 / lowBits : 0;
+            int lowMask = (1 << lowBits) - 1;
             try (FileOutputStream stream = new FileOutputStream(target)) {
                 for (int i = 0, y = yStart; i < area.height(); i++, y += yStep) {
                     input.position(y * rowBytes);
                     input.get(row);
                     for (int x = xStart, j = 0; j < output.length; x += xStep) {
                         int code;
-                        if (format == ImageFormat.RAW10) {
-                            int group = (x / 4) * 5, phase = x % 4;
-                            code = ((row[group + phase] & 255) << 2) | ((row[group + 4] >> (phase * 2)) & 3);
+                        if (lowBits > 0) {
+                            int group = (x / groupSize) * (groupSize + 1), lane = x % groupSize;
+                            code = ((row[group + lane] & 255) << lowBits)
+                                    | ((row[group + groupSize] >> (lane * lowBits)) & lowMask);
                         } else {
                             code = (row[2 * x] & 255) | ((row[2 * x + 1] & 255) << 8);
                         }

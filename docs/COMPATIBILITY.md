@@ -1,3 +1,11 @@
+# JCam 10.1
+
+支持 Android 10（API 29）及以上的 ARM64 设备。拍摄模式依赖系统开放的 Camera2 RAW 通道。不同机型、镜头和系统固件可用的 RAW 格式、尺寸与同步能力不同。
+
+本次基于 8.6.0。N7 的预编译缓存只用于系统指纹和模型哈希匹配的设备。天玑兼容路径已编译，实际 APU 和 Mali 性能仍待真机验证。安装包详见 [Release](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/tag/v10.1)。
+
+以下为历史记录。
+
 # JCam 一瞬测试版 code27
 
 本版为 ARM64 Android 单 APK，Android 10（API 29）及以上。拍摄需要系统向第三方应用开放 Camera2 RAW；无需 root，也无需预装小米相机算法文件。

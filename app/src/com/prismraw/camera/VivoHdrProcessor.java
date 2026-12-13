@@ -19,10 +19,7 @@ import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 /** Native fusion, sensor-profile-preserving Classic DNG and gallery publishing. */
 final class VivoHdrProcessor {
@@ -30,9 +27,12 @@ final class VivoHdrProcessor {
 
     static RawStore.Saved merge(Context context, VivoHdrBurst batch) throws Exception {
         long prepareStartedAt = SystemClock.elapsedRealtime();
-        VivoHdrBurst.Inputs inputs = batch.prepare();
+        JSONArray groups = new JSONArray();
+        VivoHdrBurst.Inputs inputs = batch.superRaw ? batch.prepareSuperRaw(groups) : batch.prepare();
         long profileStartedAt = SystemClock.elapsedRealtime();
         File job = batch.job;
+        File script = new File(job, "runtime");
+        JSONObject temporal = null;
         CaptureResult reference = batch.results[inputs.reference];
         Integer referenceIso = reference.get(CaptureResult.SENSOR_SENSITIVITY);
         Range<Integer> isoRange = batch.characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
@@ -44,9 +44,12 @@ final class VivoHdrProcessor {
         long fusionStartedAt = SystemClock.elapsedRealtime();
         VivoAihdr.Result merged = null;
         if (batch.night) VivoNight.merge(context, batch, inputs);
-        else merged = VivoAihdr.merge(context, job, inputs.width, inputs.height, inputs.cfa,
-                inputs.files, inputs.counts, inputs.exposures, inputs.exposureSeconds,
-                inputs.shot, inputs.read, inputs.whiteBalance, batch.superRaw, referenceGain);
+        else {
+            if (batch.superRaw) temporal = runTemporal(context, job, inputs, groups);
+            merged = VivoAihdr.merge(context, job, inputs.width, inputs.height, inputs.cfa,
+                    inputs.files, inputs.counts, inputs.exposures, inputs.exposureSeconds,
+                    inputs.shot, inputs.read, inputs.whiteBalance, batch.superRaw, referenceGain);
+        }
         long exportStartedAt = SystemClock.elapsedRealtime();
         for (File frame : inputs.files) frame.delete();
         JSONObject spec = new JSONObject().put("width", inputs.width).put("height", inputs.height)
@@ -54,37 +57,14 @@ final class VivoHdrProcessor {
                 .put("linearWhite", batch.night ? 1 : merged.linearWhite)
                 .put("iso", referenceIso)
                 .put("exposureNs", reference.get(CaptureResult.SENSOR_EXPOSURE_TIME));
-        if (batch.night) spec.put("rawCodeWhite", VivoAihdr.WHITE_LEVEL);
+        if (batch.night || batch.superRaw) spec.put("rawCodeWhite", VivoAihdr.WHITE_LEVEL);
         Float aperture = reference.get(CaptureResult.LENS_APERTURE);
         if (aperture != null) spec.put("aperture", aperture);
         Files.write(new File(job, "job.json").toPath(), spec.toString().getBytes(StandardCharsets.UTF_8));
-        File runtime = JtlWorker.install(context);
-        File script = new File(job, "runtime");
-        if (!script.mkdir()) throw new IOException("无法准备 HDR 显影");
         Process process = null;
         try {
-            try (ZipInputStream archive = new ZipInputStream(context.getAssets().open("jsr-sf-runtime.zip"))) {
-                ZipEntry entry;
-                while ((entry = archive.getNextEntry()) != null) {
-                    String name = entry.getName();
-                    if (!name.matches("[a-zA-Z0-9_]+\\.(py|wgsl|json)")) throw new IOException("HDR 资源路径无效");
-                    Files.copy(archive, new File(script, name).toPath());
-                }
-            }
-            String lib = context.getApplicationInfo().nativeLibraryDir;
             File log = new File(job, "export.log");
-            ProcessBuilder command = new ProcessBuilder(lib + "/libjtlrunner.so", "-BusS",
-                    new File(script, "vivo_hdr_export.py").getPath(), job.getPath());
-            command.directory(job).redirectErrorStream(true).redirectOutput(log);
-            Map<String, String> env = command.environment();
-            env.put("LD_LIBRARY_PATH", runtime + "/links");
-            env.put("JTL_LIB", lib);
-            env.put("PYTHONHOME", runtime.getPath());
-            env.put("PYTHONPATH", script + ":" + runtime + "/stdlib.zip:" + runtime + "/python:" + runtime + "/jtl");
-            env.put("HOME", job.getPath());
-            env.put("TMPDIR", job.getPath());
-            env.put("OPENBLAS_NUM_THREADS", "1");
-            process = command.start();
+            process = JsrSfProcessor.engine(context, job, "vivo_hdr_export.py", log).start();
             File request = new File(job, "preview-request.json");
             long deadline = SystemClock.elapsedRealtime() + 180000;
             boolean previewDone = false;
@@ -102,12 +82,13 @@ final class VivoHdrProcessor {
                 throw new IOException("HDR 全分辨率 DNG 导出失败");
             String name = outputName(batch);
             spec.put("capture", batch.night ? "Night Camera2 RAW burst" :
-                    batch.superRaw ? "SuperRAW experimental CFA exposure bracket" : "AIHDR exposure bracket")
+                    batch.superRaw ? "SuperRAW CFA exposure bracket" : "AIHDR exposure bracket")
                     .put("rawUnmodified", false).put("groupCounts", new JSONArray(inputs.capturedCounts))
                     .put("modelGroupCounts", new JSONArray(inputs.counts))
                     .put("modelFrameIndices", new JSONArray(inputs.modelFrameIndices))
-                    .put("measuredExposures", new JSONArray(inputs.exposures))
-                    .put("shotNoise", new JSONArray(inputs.shot)).put("readVariance", new JSONArray(inputs.read));
+                    .put("measuredExposures", new JSONArray(inputs.exposures));
+            if (temporal != null) spec.put("temporalNoise", temporal);
+            else spec.put("shotNoise", new JSONArray(inputs.shot)).put("readVariance", new JSONArray(inputs.read));
             if (merged != null) spec.put("modelSeconds", merged.modelSeconds).put("fusionSeconds", merged.wallSeconds)
                     .put("tiles", merged.tiles);
             else spec.put("backend", "PD2547MA CPU RAWNR");
@@ -157,6 +138,37 @@ final class VivoHdrProcessor {
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             }
             JsrSfProcessor.deleteJob(script);
+        }
+    }
+
+    private static JSONObject runTemporal(Context context, File job, VivoHdrBurst.Inputs inputs,
+                                          JSONArray groups) throws Exception {
+        JSONObject spec = new JSONObject().put("width", inputs.width).put("height", inputs.height)
+                .put("cfa", inputs.cfa).put("groups", groups);
+        Files.write(new File(job, "superraw.json").toPath(), spec.toString().getBytes(StandardCharsets.UTF_8));
+        File log = new File(job, "temporal.log");
+        Process worker = JsrSfProcessor.engine(context, job, "superraw_temporal.py", log).start();
+        try {
+            if (!worker.waitFor(95, TimeUnit.SECONDS)) throw new IOException("SuperRAW 帧间处理超时");
+            if (worker.exitValue() != 0) throw new IOException("SuperRAW 帧间处理失败，退出码 " + worker.exitValue());
+            JSONObject report = new JSONObject(new String(Files.readAllBytes(
+                    new File(job, "superraw-noise.json").toPath()), StandardCharsets.UTF_8));
+            for (File frame : inputs.files) {
+                if (frame.length() != 2L * inputs.width * inputs.height)
+                    throw new IOException("SuperRAW 曝光档输出不完整");
+            }
+            JSONArray results = report.getJSONArray("groups");
+            for (int i = 0; i < groups.length(); i++) {
+                JSONObject group = groups.getJSONObject(i);
+                results.getJSONObject(i).put("frameIndices", group.getJSONArray("indices"));
+                JSONArray frames = group.getJSONArray("frames");
+                for (int f = 0; f < frames.length(); f++) new File(job, frames.getString(f)).delete();
+            }
+            return report;
+        } finally {
+            if (worker.isAlive()) worker.destroyForcibly();
+            if (log.isFile() && log.length() < 64 * 1024)
+                Log.i("JCamVivoHdr", new String(Files.readAllBytes(log.toPath()), StandardCharsets.UTF_8).trim());
         }
     }
 

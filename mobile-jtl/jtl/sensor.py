@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 import ort_mobile as ort
 import tifffile
-import highlights
+import capture
 
 SRGB_XYZ=np.array([[.4124564,.3575761,.1804375],[.2126729,.7151522,.0721750],[.0193339,.1191920,.9503041]])
 GRBG=np.array([[1,0],[2,1]])
@@ -147,7 +147,30 @@ def shade_rows(image, columns, full_height, top, cancelled):
         rows *= gains
 
 
-def read(raw,quick,cancelled,progress=None,quick_edge=640,speed=None,retain=None,demosaicer=None,peak_plane=None):
+def camera_profile(raw):
+    # Only read the camera color profile. Bayer shading and crop stay with the release.
+    from linear_dng import bayer_profile
+    source = getattr(raw, 'metadata_path', raw.path)
+    if Path(source).suffix.lower() != '.dng':
+        return None
+    try:
+        with tifffile.TiffFile(source) as doc:
+            pages = list(doc.pages)
+            for page in pages:
+                if page.photometric == 32803 and not page.subfiletype & 1:
+                    break
+                if page.pages is not None:
+                    pages.extend(page.pages)
+            else:
+                return None
+            tags = {t.code: t for t in doc.pages[0].tags.values()}
+            tags.update({t.code: t for t in page.tags.values()})
+            return bayer_profile(tags)
+    except (AttributeError, ValueError, TypeError, IndexError, KeyError, OSError, struct.error, OverflowError):
+        return None
+
+
+def read(raw,quick,cancelled,progress=None,quick_edge=640,speed=None,retain=None,demosaicer=None,peak_plane=None,record=None):
     sizes=raw.sizes;pattern=raw.raw_pattern;desc=raw.color_desc.rstrip(b'\0')
     if pattern is None or pattern.shape!=(2,2) or desc not in (b'RGBG',b'RGB') or abs(sizes.pixel_aspect-1)>1e-4 or (sizes.iheight,sizes.iwidth)!=(sizes.height,sizes.width):return None
     plane=raw.raw_image_visible
@@ -155,26 +178,35 @@ def read(raw,quick,cancelled,progress=None,quick_edge=640,speed=None,retain=None
     pat=np.array([[raw.raw_color(sizes.top_margin+row,sizes.left_margin+col) for col in range(2)] for row in range(2)])
     colors=np.array([b'RGB'.index(desc[item]) for item in pat.ravel()]).reshape(2,2)
     if not any(np.array_equal(np.roll(colors,(row,col),(0,1)),GRBG) for row in range(2) for col in range(2)):return None
-    black=np.asarray(raw.black_level_per_channel,'f');white=np.asarray(raw.camera_white_level_per_channel or [raw.white_level]*4,'f');wb=np.asarray(raw.camera_whitebalance,'f')
+    calibration=capture.Calibration.resolve(raw,plane if peak_plane is None else peak_plane,pat)
+    black,white=calibration.black,calibration.reference
+    wb=np.asarray(raw.camera_whitebalance,'f')
     if not np.all(np.isfinite(wb[:3]) & (wb[:3]>0)):wb=np.asarray(raw.daylight_whitebalance,'f')
-    if not np.all(np.isfinite(wb[:3]) & (wb[:3]>0)):raise ValueError('缺少可用的相机白平衡。')
+    if not np.all(np.isfinite(wb[:3]) & (wb[:3]>0)):raise ValueError('Invalid camera white balance')
     wb=wb/wb[1];wb[3]=wb[3] if np.isfinite(wb[3]) and wb[3]>0 else 1.;gain=float(wb.max());matrix=raw.color_matrix[:,:3].copy()
     if not np.isfinite(matrix).all() or abs(np.linalg.det(matrix))<1e-6:
         converted=raw.rgb_xyz_matrix[:3].astype('d')@SRGB_XYZ;normalized=converted/np.where(abs(converted.sum(1,keepdims=True))>1e-8,converted.sum(1,keepdims=True),1)
         if not np.isfinite(normalized).all() or abs(np.linalg.det(normalized))<1e-6:raise ValueError('缺少可用的相机色彩矩阵。')
         matrix=np.linalg.inv(normalized).astype('f')
+    bounds=calibration.channel_bounds(wb)
+    gain=float(bounds.max())
     signal,observed=camera_mosaic(plane,pat,colors,black,white,wb,gain,cancelled,peak_plane)
     image=(demosaicer or demosaic)(signal,colors,gain,cancelled,progress=progress,speed=speed);del signal
+    rescued=camera_profile(raw)
+    if rescued is not None:matrix=rescued
     left,top,width,height=raw.visible_crop
     left-=sizes.left_margin;top-=sizes.top_margin
     if width<=0 or height<=0 or not (0<=left<=sizes.width-width and 0<=top<=sizes.height-height):
         left,top,width,height=0,0,sizes.width,sizes.height
-    image=image[top:top+height,left:left+width]
-    highlights.recover(image,wb,observed,cancelled)
-    shading=read_shading(getattr(raw,'path',None),plane.shape if peak_plane is None else peak_plane.shape)
-    if shading:
-        apply_shading(image,shading,colors,plane.shape,left,top,cancelled)
-    image=np.ascontiguousarray(crop_and_orient(image,(0,0,width,height),int(sizes.flip)))
+    sites=calibration.evidence(plane,pat,top,left,height,width,cancelled)
+    image=np.ascontiguousarray(image[top:top+height,left:left+width])
+    missing=capture.reconstruct(image,bounds,sites,cancelled)
+    del sites
+    def orient(a):
+        return np.ascontiguousarray(crop_and_orient(a,(0,0,width,height),int(sizes.flip)))
+    if record is not None and missing is not None:record['clipping']=orient(missing)
+    # Keep the release's Bayer lens policy. Do not apply N7's lens map twice.
+    image=orient(image)
     if retain:retain(image,matrix)
     return to_working(image,matrix,quick_edge if quick else None,cancelled,inplace=retain is None)
 
@@ -184,5 +216,5 @@ def to_working(image,matrix,edge,cancelled,inplace=False):
     output=image if inplace else np.empty_like(image)
     for top in range(0,len(image),128):
         if cancelled():raise InterruptedError('已取消')
-        rows=image[top:top+128];np.maximum(rows@matrix.T,0,out=output[top:top+len(rows)])
+        rows=image[top:top+128];output[top:top+len(rows)]=rows@matrix.T
     return output

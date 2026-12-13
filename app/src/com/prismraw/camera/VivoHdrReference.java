@@ -19,6 +19,10 @@ final class VivoHdrReference {
     }
 
     static int clarity(ByteBuffer raw, boolean packed, int stride, int width, int height, int bits, int phase) {
+        return clarity(raw, packed ? 10 : 0, stride, width, height, bits, phase);
+    }
+
+    static int clarity(ByteBuffer raw, int packedBits, int stride, int width, int height, int bits, int phase) {
         if (width < 480 || width > 40320 || height < 360 || height > 30240) return -1;
         int x = (width / 16 + 4) & ~7;
         int y = (height / 16 + 1) & ~1;
@@ -35,9 +39,9 @@ final class VivoHdrReference {
                     int bottom = top + 4 * stride;
                     for (int dx = 0; dx <= 16; dx += 8) {
                         int lane = col + dx;
-                        int sum = sample(raw, packed, top, lane) + sample(raw, packed, top, lane + 4)
-                                + sample(raw, packed, bottom, lane) + sample(raw, packed, bottom, lane + 4);
-                        grid[next++] = LIGHT[packed ? sum * 4 : Math.min(4095, sum >> shift)];
+                        int sum = sample(raw, packedBits, top, lane) + sample(raw, packedBits, top, lane + 4)
+                                + sample(raw, packedBits, bottom, lane) + sample(raw, packedBits, bottom, lane + 4);
+                        grid[next++] = LIGHT[packedBits == 0 ? Math.min(4095, sum >> shift) : sum * 4];
                     }
                 }
                 light += (grid[1] + grid[3] + grid[5] + grid[7] + 4) >> 3;
@@ -51,8 +55,8 @@ final class VivoHdrReference {
         return mean == 0 ? 0 : detail / mean;
     }
 
-    private static int sample(ByteBuffer raw, boolean packed, int row, int x) {
-        if (packed) return raw.get(row + x + x / 4) & 255;
+    private static int sample(ByteBuffer raw, int packedBits, int row, int x) {
+        if (packedBits != 0) return raw.get(row + x + x / (8 / (packedBits - 8))) & 255;
         int offset = row + 2 * x;
         return (raw.get(offset) & 255) | ((raw.get(offset + 1) & 255) << 8);
     }

@@ -1,37 +1,26 @@
 {
-  "versionCode": 27,
-  "platform": "Windows / JDK17 / Android API35 tools / NDK r29",
-  "javaSourcesCompiled": 68,
-  "runtimeEntriesVerified": 217,
-  "packageCrcPassed": true,
-  "zipalignPassed": true,
-  "components": {
-    "classes.dex": {
-      "equal": true,
-      "publishedSha256": "2c35ebdf6780ef7d47253f1d83cc44954ca5f199d4bfed136af7b0828ced4374",
-      "rebuiltSha256": "2c35ebdf6780ef7d47253f1d83cc44954ca5f199d4bfed136af7b0828ced4374"
-    },
-    "AndroidManifest.xml": {
-      "equal": true,
-      "publishedSha256": "5d478f87f8c57203cecd27520676b062cdb433dafc4f06d3f938b7eb9cb79494",
-      "rebuiltSha256": "5d478f87f8c57203cecd27520676b062cdb433dafc4f06d3f938b7eb9cb79494"
-    },
-    "resources.arsc": {
-      "equal": true,
-      "publishedSha256": "e5932fa498952b97f598a2dd5f86e1eb0720ad31580c48d1d13b81441fe5b854",
-      "rebuiltSha256": "e5932fa498952b97f598a2dd5f86e1eb0720ad31580c48d1d13b81441fe5b854"
-    },
-    "lib/arm64-v8a/libJCamM9.so": {
-      "equal": true,
-      "publishedSha256": "7f5c04f84ed0f5c9eb81df3dd66f362509134b8993e1c8fcaf2e3a7fb6257ca0",
-      "rebuiltSha256": "7f5c04f84ed0f5c9eb81df3dd66f362509134b8993e1c8fcaf2e3a7fb6257ca0"
-    },
-    "assets/jtl-runtime.zip": {
-      "equal": true,
-      "publishedSha256": "5f6b8101e7c3a13e478ede0bc2e9b66e7156b881d21798598ae6b16740aaa691",
-      "rebuiltSha256": "5f6b8101e7c3a13e478ede0bc2e9b66e7156b881d21798598ae6b16740aaa691"
-    }
+  "versionCode": 70,
+  "versionName": "10.1",
+  "referenceSha256": "58d1e692847346679e529399ce42a377b8ae120b830592f30319d7bfaa5436ad",
+  "platform": "Windows, JDK 17, Android API 35, NDK r29, Apktool 2.11.1",
+  "javaSourcesCompiled": 79,
+  "smaliFilesAssembled": 307,
+  "classesDexSha256": "ef5fb6174f847ebe37cd31bfb376e1f777eaf6c39122c59f682d2911a0aee2c6",
+  "entriesVerified": 293,
+  "nativeLibrariesRebuiltAndMatched": {
+    "lib/arm64-v8a/libJCamN7.so": "c6376f38f9061ad8420958b1db9a0668ff354aab1e9310f9ef45d71559a34f67",
+    "lib/arm64-v8a/libJCamN7Raw.so": "91b55e5b2fe46f5aee8d22c67910a47e7675a868e4fd468cab1d2b249d345bdd",
+    "lib/arm64-v8a/libJCamN7Worker.so": "712b78fc613e9d9f6b06d987a5ed1b2c9023f531c2b435959e707dfefe8c06a2",
+    "lib/arm64-v8a/libjtlrange.so": "701489fdc9357e9cb727d2a33af3d5d030f3fc70599e79d5555c0a5f67188cc3",
+    "lib/arm64-v8a/libjtlfast.so": "36c0cfa6f5525d79aeb4cea09a118009c9dda0b43319c621eb726578b3452679",
+    "lib/arm64-v8a/libjtlcms.so": "17d8513bbd41ca67b92e30db5fa075ec821dd6026f01301eaa3bb7d5412dad2b"
   },
-  "scope": "Java bytecode/manifest/resources match published APK. Other native SDKs/models/Python binary extensions reused. Original signing key not included or used.",
-  "localBuildReportSha256": "0aed1b3513292047c8cd00d5053e723c1ed3cfde5ddd4276717be63304775a6b"
+  "runtimeScriptArchives": {
+    "assets/jsr-sf-runtime.zip": 22,
+    "assets/jtl-runtime.zip": 44,
+    "assets/m9-runtime.zip": 29
+  },
+  "entryCheck": "Uncompressed contents, including members inside runtime ZIPs",
+  "zipalign16k": true,
+  "productionKeyIncluded": false
 }

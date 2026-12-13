@@ -15,11 +15,17 @@ final class ColorDng {
     }
     private final SortedMap<Integer,Tag> tags=new TreeMap<>();
     private static ByteBuffer bytes(int size){return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);}
-    private void numbers(int id,int type,int... values){
+    void numbers(int id,int type,int... values){
         int n=(type==1?1:type==3?2:4);
         ByteBuffer b=bytes(n*values.length);
         for(int v:values){if(n==1)b.put((byte)v);else if(n==2)b.putShort((short)v);else b.putInt(v);}
         tags.put(id,new Tag(type,values.length/(type==5||type==10?2:1),b.array()));
+    }
+    void data(int id, int type, byte[] value) {
+        tags.put(id, new Tag(type, value.length, value));
+    }
+    void ascii(int id, String value) {
+        data(id, 2, (value + "\0").getBytes(StandardCharsets.US_ASCII));
     }
     static boolean supports(int w,int h){
         return w>=512&&h>=384&&(long)w*h<=16000000&&Math.abs(3L*w-4L*h)*100<=8L*h;
@@ -80,6 +86,10 @@ final class ColorDng {
         tags.put(50708,new Tag(2,name.length,name));numbers(50717,4,1023,1023,1023);
         numbers(50721,10,3240454,1000000,-1537139,1000000,-498531,1000000,-969266,1000000,1876011,1000000,41556,1000000,55643,1000000,-204026,1000000,1057225,1000000);
         numbers(50728,5,1,1,1,1,1,1);numbers(50778,3,21);
+        return stripHeader();
+    }
+    byte[] stripHeader(){
+        numbers(273,4,0);
         int extra=8+2+12*tags.size()+4,total=extra;
         for(Tag t:tags.values())if(t.value.length>4)total+=(t.value.length+1)&~1;
         numbers(273,4,total);ByteBuffer b=bytes(total);

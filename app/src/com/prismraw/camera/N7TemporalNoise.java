@@ -7,6 +7,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.util.Arrays;
+import java.util.concurrent.*;
+import java.util.ArrayList;
 
 /** Estimates sensor noise in sparse, registered patches of the normalized RAW planes. */
 final class N7TemporalNoise {
@@ -44,16 +46,46 @@ final class N7TemporalNoise {
             if (result.alignedFrames < 5) return result;
             float[][] samples = new float[result.alignedFrames][TILES * PIXELS];
             double[][] weights = new double[result.alignedFrames][TILES];
-            for (int f = 0; f < result.alignedFrames; f++) {
-                readFrame(directory, accepted[f], width, height, motion, frames + accepted[f] * gridBytes,
-                    gw, gh, samples[f], weights[f]);
-            }
-            for (int p = 0; p < 4; p++) {
-                int count = result.alignedFrames;
-                double[] values = new double[count];
-                for (int f = 0; f < count; f++) values[f] = profile[8 * accepted[f] + p];
-                double vendorShot = quantile(values, count, .5) * span;
-                result.phases[p] = estimatePhase(samples, weights, p, span, vendorShot);
+            // Independent frames and phases only. All reductions retain their original order.
+            ExecutorService pool=Executors.newFixedThreadPool(3);
+            try {
+                ArrayList<Callable<Void>> tasks=new ArrayList<>();
+                for(int k=0;k<result.alignedFrames;k++){
+                    final int f=k;
+                    tasks.add(()->{
+                        readFrame(directory, accepted[f], width, height, motion, frames + accepted[f] * gridBytes,
+                                  gw, gh, samples[f], weights[f]);
+                        return null;
+                    });
+                }
+                for(Future<Void> work:pool.invokeAll(tasks))work.get();
+                tasks.clear();
+                for(int k=0;k<4;k++){
+                    final int p=k;
+                    tasks.add(()->{
+                        int count=result.alignedFrames;
+                        double[] values=new double[count];
+                        for(int f=0;f<count;f++)values[f]=profile[8*accepted[f]+p];
+                        double vendorShot=quantile(values,count,.5)*span;
+                        result.phases[p]=estimatePhase(samples,weights,p,span,vendorShot);
+                        return null;
+                    });
+                }
+                for(Future<Void> work:pool.invokeAll(tasks))work.get();
+            } catch(ExecutionException ex) {
+                Throwable cause=ex.getCause();
+                if(cause instanceof Error)throw (Error)cause;
+                if(cause instanceof RuntimeException)throw (RuntimeException)cause;
+                throw new IOException(cause);
+            } catch(InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IOException(ex);
+            } finally {
+                pool.shutdownNow();
+                boolean interrupted=false;
+                for(;;)try{if(pool.awaitTermination(1,TimeUnit.SECONDS))break;}
+                catch(InterruptedException ex){interrupted=true;}
+                if(interrupted)Thread.currentThread().interrupt();
             }
         }
         return result;
@@ -87,18 +119,31 @@ final class N7TemporalNoise {
         return true;
     }
 
-    private static float pixel(ByteBuffer pixels, ByteBuffer clip, int offset, double weight) {
+    private static float pixel(ByteBuffer pixels, ByteBuffer clip, int offset, double weight, int phase, float[] levels) {
         if (weight == 0) return 0;
+        if(levels!=null){
+            int code=pixels.getShort(offset*2)&0xffff;
+            float black=levels[phase],white=levels[4];
+            return code==0||code>=white?Float.NaN:(float)(weight*((code-black)/(white-black)));
+        }
         return clip.get(offset) == 0 ? (float) (weight * pixels.getFloat(offset * Float.BYTES)) : Float.NaN;
     }
 
     private static void readFrame(File directory, int frame, int width, int height, ByteBuffer motion,
                                   int motionBase, int gw, int gh, float[] samples, double[] weights) throws IOException {
-        try (FileInputStream raw = new FileInputStream(new File(directory, frame + ".f32"));
-             FileInputStream clip = new FileInputStream(new File(directory, frame + ".u8"))) {
-            long sites = (long) width * height;
-            ByteBuffer pixels = map(raw.getChannel(), sites * Float.BYTES);
-            ByteBuffer censor = map(clip.getChannel(), sites);
+        File calibration=new File(directory,frame+".levels");
+        float[] levels=null;
+        if(calibration.exists()){
+            byte[] bytes=java.nio.file.Files.readAllBytes(calibration.toPath());
+            if(bytes.length!=20)throw new IOException("N7 bad levels");
+            levels=new float[5];
+            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(levels);
+        }
+        try(FileInputStream raw=new FileInputStream(new File(directory,frame+(levels==null?".f32":".u16")));
+            FileInputStream clip=levels==null?new FileInputStream(new File(directory,frame+".u8")):null) {
+            long sites=(long)width*height;
+            ByteBuffer pixels=map(raw.getChannel(),sites*(levels==null?4:2));
+            ByteBuffer censor=clip==null?null:map(clip.getChannel(),sites);
             Arrays.fill(samples, Float.NaN);
             for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) {
                 int x = origin(i, NX, width, (i + j) % 3 - 1);
@@ -119,8 +164,8 @@ final class N7TemporalNoise {
                     int point = (sy + 4 * yy) * width + sx + 4 * xx;
                     for (int p = 0; p < 4; p++) {
                         int index = point + (p / 2) * width + p % 2;
-                        samples[base++] = pixel(pixels, censor, index, a) + pixel(pixels, censor, index + 2, b)
-                            + pixel(pixels, censor, index + 2 * width, c) + pixel(pixels, censor, index + 2 * width + 2, d);
+                        samples[base++] = pixel(pixels, censor, index, a, p, levels) + pixel(pixels, censor, index + 2, b, p, levels)
+                            + pixel(pixels, censor, index + 2 * width, c, p, levels) + pixel(pixels, censor, index + 2 * width + 2, d, p, levels);
                     }
                 }
             }

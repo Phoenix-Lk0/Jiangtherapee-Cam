@@ -291,14 +291,17 @@ def make_fixture(fixture, paths, spec, lib):
     return (2*h, 2*w), ref
 
 
-def registration_parameters(w, h, iso, work_white):
+def registration_parameters(w, h, iso, work_white, *, linear_guide=False):
     from dsp_tables import ClassicTables
 
     tables = ClassicTables()
     d = tables.build_descriptor(iso_speed=iso)
-    fullwell, read_e, shot, read = measured_ptc(iso, work_white)
     peak = int(tables.vst_table_4096[-1])
-    tables.vst_table_4096, guide_scale = vst_curve(shot, read, peak)
+    if linear_guide:
+        fullwell = read_e = shot = read = guide_scale = None
+    else:
+        fullwell, read_e, shot, read = measured_ptc(iso, work_white)
+        tables.vst_table_4096, guide_scale = vst_curve(shot, read, peak)
     for k in ('bm_ref_roi_xs', 'bm_ref_roi_w', 'bm_subroi_w', 'bm_subpitch_w',
               'bm_ref_roi_ys', 'bm_ref_roi_h', 'bm_subroi_h', 'bm_subpitch_h'):
         scale = w / 6008 if k.endswith(('xs', '_w')) else h / 4008
@@ -322,12 +325,15 @@ def align_frames(stage, native, frames, metas, parameters, tca, work_white, iso,
     # The matcher looks up half the summed WB-corrected 2x2 Bayer codes.
     # Propagate the independent site variances for a locally neutral patch.
     gains = np.asarray(reg_metas[0].wb_rggb_q8, dtype=np.float64) / 256.
-    reg_shot = shot * gains.sum() / 8.
-    reg_read = read * (gains @ gains) / 4.
-    vst, _ = vst_curve(reg_shot, reg_read, peak)
-    print(f'JSR_PTC iso={iso} fullwell_e={fullwell:.4f} read_e={read_e:.4f} '
-          f'work_white={work_white} shot={shot:.7g} read_var={read:.7g} '
-          f'reg_shot={reg_shot:.7g} reg_read_var={reg_read:.7g}', flush=True)
+    if shot is None:
+        vst = np.rint(np.arange(4096, dtype=np.float64) * (peak / 4095)).astype(np.int32)
+    else:
+        reg_shot = shot * gains.sum() / 8.
+        reg_read = read * (gains @ gains) / 4.
+        vst, _ = vst_curve(reg_shot, reg_read, peak)
+        print(f'JSR_PTC iso={iso} fullwell_e={fullwell:.4f} read_e={read_e:.4f} '
+              f'work_white={work_white} shot={shot:.7g} read_var={read:.7g} '
+              f'reg_shot={reg_shot:.7g} reg_read_var={reg_read:.7g}', flush=True)
 
     def timed(name, fn):
         def run(*args):

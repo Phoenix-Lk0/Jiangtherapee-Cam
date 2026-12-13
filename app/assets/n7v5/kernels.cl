@@ -1,4 +1,5 @@
 // Port of GlassCam N7 V5, product commit 25ca8b1b644d. See bundle NOTICE.
+
 static inline float n7v5_f3(float3 v, uint i) {
     return i == 0u ? v.x : i == 1u ? v.y : v.z;
 }
@@ -17,6 +18,12 @@ static inline uint n7v5_u4(uint4 v, uint i) {
 
 __constant float N7V5_FEATURE_LIMIT = 1024.0f;
 __constant float N7V5_WEIGHT_SMOOTHING = 0.25f;
+
+// JCam 8.6: this N7 prior works on the Bayer mosaic and never learned the saturation (1)
+// or underflow (2) codes - in the current weights they drive the output to black. Fold
+// them into 0 so the mosaic value passes through, and keep 3 (dead / outside support).
+static inline uchar n7v5_kind(uchar k) { return k == 3 ? (uchar)3 : (uchar)0; }
+
 __constant float N7V5_TAYLOR_POS_SIGMA_SQ = 0.25f;
 __constant float N7V5_LN2 = 0.69314718055994530942f;
 
@@ -71,17 +78,16 @@ static inline float2 n7v5_flow_at(__global const float2 *flow, uint f, float gx_
 typedef struct {
     uint4 image;    // (W, H, F, 0)
     int4 region;    // (scx0, scy0, sc_w, sc_h)
-    int4 hregion;   // (hy0, h_rows, 0, 0)
+    int4 hregion;   // (hy0, h_rows, expected_frame_offset, 0)
 } N7V5LowpassParams;
 
-__kernel void n7v5_lowpass_h(__global const float *raw,
-                           __global const uchar *kinds,
+__kernel void n7v5_lowpass_h(__global const float *raw, __global const uchar *kinds,
                            __global float2 *horiz,
                            N7V5LowpassParams p) {
     uint3 gid = (uint3)(get_global_id(0), get_global_id(1), get_global_id(2));
     uint lx = gid.x;
     uint ly = gid.y;
-    uint fp = gid.z; // f * 4 + phase
+    uint fp = gid.z;
     uint sc_w = (uint)(p.region.z);
     uint h_rows = (uint)(p.hregion.y);
     uint F = p.image.z;
@@ -137,7 +143,8 @@ __kernel void n7v5_lowpass_v(__global const float2 *horiz,
     }
     float mass = total.y / 81.0f;
     float denom = max(mass, 1e-6f);
-    expected[(fp * sc_h + ly) * sc_w + lx] = (total.x / 81.0f) / denom;
+    const uint output_phase = fp + 4u * (uint)p.hregion.z;
+    expected[(output_phase * sc_h + ly) * sc_w + lx] = (total.x / 81.0f) / denom;
 }
 
 // -----------------------------------------------------------------------------
@@ -150,6 +157,7 @@ typedef struct {
     uint4 q_local;      // (q_lx0, q_ly0, q_pw, q_ph) query slice inside fc_window
     int4 exp_origin;    // (scx0, scy0, sc_w, sc_h) expected buffer origin & dims
     uint4 order;        // canonical_cfa_order: [red, red^1, blue^1, blue]
+    uint4 range;        // (first_frame, end_frame, expected_frame_offset, 0)
 } N7V5FrameInputsParams;
 
 typedef struct {
@@ -157,8 +165,8 @@ typedef struct {
     float4 model_k0, model_k2;
 } N7V5FrameParameters;
 
-static inline void n7v5_frame_inputs_impl(__global const float *raw,
-                                          __global const uchar *kinds,
+static inline void n7v5_frame_inputs_impl(__global const float *raw, __global const uchar *kinds,
+                                          __global const float *raw0, __global const uchar *kinds0,
                                           __global const float2 *flow,
                                           __global const float *reliability,
                                           __global const float *expected,
@@ -172,7 +180,15 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
     uint ly = gid.y;
     uint fw = p.fc_window.z;
     uint fh = p.fc_window.w;
-    if (lx >= fw || ly >= fh) return;
+    const uint pitch = p.range.w;
+    if (lx >= fw || ly >= fh) {
+        for(uint f=max(1u,p.range.x);f<p.range.y;++f){
+            uint pos=((f-max(1u,p.range.x))*pitch*pitch+ly*pitch+lx)*17u;
+            vstore16((float16)(0.0f),0,inputs+pos);
+            inputs[pos+16u]=0.0f;
+        }
+        return;
+    }
 
     uint W = p.image.x, H = p.image.y, F = p.image.z;
     int sw = (int)(W >> 1), sh = (int)(H >> 1);
@@ -198,11 +214,11 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
         uint py = ph >> 1;
         uint px = ph & 1u;
         uint r_idx = (ny + py) * W + (nx + px);
-        uchar rk = kinds[r_idx];
+        uchar rk = kinds0[r_idx];
         ref_kind[ph] = rk;
         bool rv = (rk <= 2);
         ref_valid[ph] = rv;
-        float rc = rv ? raw[r_idx] : 0.0f;
+        float rc = rv ? raw0[r_idx] : 0.0f;
         ref_val[ph] = rc;
 
         uint e_idx = (ph * (uint)(sc_h) + (uint)(cy - scy0)) * (uint)(sc_w) + (uint)(cx - scx0);
@@ -212,14 +228,14 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
         uint idx_l = ((uint)(cy) * 2u + py) * W + ((uint)(cxl) * 2u + px);
         uint idx_d = ((uint)(cyd) * 2u + py) * W + ((uint)(cx) * 2u + px);
         uint idx_u = ((uint)(cyu) * 2u + py) * W + ((uint)(cx) * 2u + px);
-        float vr = (kinds[idx_r] <= 2) ? 1.0f : 0.0f;
-        float vl = (kinds[idx_l] <= 2) ? 1.0f : 0.0f;
-        float vd = (kinds[idx_d] <= 2) ? 1.0f : 0.0f;
-        float vu = (kinds[idx_u] <= 2) ? 1.0f : 0.0f;
-        float rr = (vr > 0.0f) ? raw[idx_r] : 0.0f;
-        float rl = (vl > 0.0f) ? raw[idx_l] : 0.0f;
-        float rd = (vd > 0.0f) ? raw[idx_d] : 0.0f;
-        float ru = (vu > 0.0f) ? raw[idx_u] : 0.0f;
+        float vr = (kinds0[idx_r] <= 2) ? 1.0f : 0.0f;
+        float vl = (kinds0[idx_l] <= 2) ? 1.0f : 0.0f;
+        float vd = (kinds0[idx_d] <= 2) ? 1.0f : 0.0f;
+        float vu = (kinds0[idx_u] <= 2) ? 1.0f : 0.0f;
+        float rr = (vr > 0.0f) ? raw0[idx_r] : 0.0f;
+        float rl = (vl > 0.0f) ? raw0[idx_l] : 0.0f;
+        float rd = (vd > 0.0f) ? raw0[idx_d] : 0.0f;
+        float ru = (vu > 0.0f) ? raw0[idx_u] : 0.0f;
         float dr = rr - rc;
         float dl = rc - rl;
         float dd = rd - rc;
@@ -252,7 +268,8 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
     float xn_c = (fx_c - 0.5f * f_full_w) / f_scale;
     float yn_c = (fy_c - 0.5f * f_full_h) / f_scale;
 
-    for (uint f = 0; f < F; ++f) {
+    for (uint f = p.range.x; f < p.range.y; ++f) {
+        const uint frame_y = (f - p.range.x) * H;
         float val_norm[4];
         float ref_norm[4];
         float diff_ch[4];
@@ -283,7 +300,8 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
             float mass = 0.0f, total = 0.0f, clipped = 0.0f, propagated = 0.0f;
             float afp = n7v5_f4(frames[f].alpha, ph);
             float bfp = n7v5_f4(frames[f].beta, ph);
-            uint exp_plane_base = (f * 4u + ph) * (uint)(sc_h) * (uint)(sc_w);
+            uint exp_phase = (f - p.range.x + p.range.z) * 4u + ph;
+            uint exp_plane_base = exp_phase * (uint)(sc_h) * (uint)(sc_w);
 
             for (uint t = 0; t < 4; ++t) {
                 int ix = (int)(x0) + tap_dx[t];
@@ -291,8 +309,8 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
                 bool inside = (ix >= 0 && ix < sw && iy >= 0 && iy < sh);
                 int c_ix = clamp(ix, 0, sw - 1);
                 int c_iy = clamp(iy, 0, sh - 1);
-                uint raw_idx = (f * H + (uint)(c_iy) * 2u + py) * W + ((uint)(c_ix) * 2u + px);
-                uchar k = kinds[raw_idx];
+                uint raw_idx = (frame_y + (uint)(c_iy) * 2u + py) * W + ((uint)(c_ix) * 2u + px);
+                uchar k = n7v5_kind(kinds[raw_idx]);
                 bool valid = inside && (k <= 2);
                 float share = valid ? tap_w[t] : 0.0f;
                 float v = valid ? raw[raw_idx] : 0.0f;
@@ -348,7 +366,8 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
                                   avail_p[2] * (ref_valid[2] ? 1.0f : 0.0f) +
                                   avail_p[3] * (ref_valid[3] ? 1.0f : 0.0f));
             bool has_paired = (mask > 0.0f);
-            float rel = clamp(reliability[(f * (uint)(sh) + (uint)(cy)) * (uint)(sw) + (uint)(cx)], 0.0f, 1.0f);
+            float rel = p.image.w ? 1.0f :
+                clamp(reliability[(f * (uint)(sh) + (uint)(cy)) * (uint)(sw) + (uint)(cx)], 0.0f, 1.0f);
 
             float2 f_center = n7v5_flow_at(flow, f, fx_c, fy_c, GH, GW);
             float2 f_dx = n7v5_flow_at(flow, f, fx_c + 8.0f, fy_c, GH, GW)
@@ -390,8 +409,8 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
             ch[15] = flow_outlier;
             ch[16] = z_taylor;
 
-            uint plane_stride = fh * fw;
-            uint frame_base = (f - 1u) * plane_stride + ly * fw + lx;
+            uint plane_stride = pitch * pitch;
+            uint frame_base = (f - max(p.range.x, 1u)) * plane_stride + ly * pitch + lx;
             for (uint c = 0; c < 17; ++c) {
                 float v = ch[c];
 
@@ -401,8 +420,8 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw,
     }
 }
 
-__kernel void n7v5_frame_inputs_f32(__global const float *raw,
-                                  __global const uchar *kinds,
+__kernel void n7v5_frame_inputs_f32(__global const float *raw, __global const uchar *kinds,
+                                  __global const float *raw0, __global const uchar *kinds0,
                                   __global const float2 *flow,
                                   __global const float *reliability,
                                   __global const float *expected,
@@ -412,7 +431,7 @@ __kernel void n7v5_frame_inputs_f32(__global const float *raw,
                                   __global const N7V5FrameParameters *frames,
                                   N7V5FrameInputsParams p) {
     uint2 gid = (uint2)(get_global_id(0), get_global_id(1));
-    n7v5_frame_inputs_impl(raw, kinds, flow, reliability, expected,
+    n7v5_frame_inputs_impl(raw, kinds, raw0, kinds0, flow, reliability, expected,
                           inputs, out_available, out_censored, frames, p, gid);
 }
 
@@ -423,7 +442,7 @@ typedef struct {
     uint4 image;    // (W, H, F, flags: bit0=frame_check, bit1=offset)
     uint4 grid;     // (GW, GH, map_fw, map_fh)
     uint4 query;    // (qx, qy, qw, qh) in native pixels
-    uint4 map_org;  // (fx, fy, 0, 0) map_origin in native pixels
+    uint4 map_org;  // (fx, fy, first_frame, end_frame), origin in native pixels
     uint4 cfa;      // physical phase -> RGB channel (0,1,2)
 } N7V5UnfoldParams;
 
@@ -518,8 +537,134 @@ static inline float4 n7v5_steer_exp(float4 exponent) {
 #endif
 }
 
-__kernel void n7v5_unfold(__global const float *raw,
-                        __global const uchar *kinds,
+static inline float4 n7v5_motion_cell(__global const float *raw, uint index, uint width) {
+    return (float4)(vload2(0, raw + index), vload2(0, raw + index + width));
+}
+
+static inline int4 n7v5_motion_valid(__global const uchar *kinds, uint index, uint width) {
+    return convert_int4((uchar4)(vload2(0, kinds + index), vload2(0, kinds + index + width))) == 0;
+}
+
+// Evaluate the remaining mismatch at the same corrected coordinates used by the splat.
+// Each lane is a physical Bayer phase, so the four noise profiles stay in sensor order.
+__kernel void n7v5_motion_residual(__global const float *raw, __global const uchar *kinds,
+                                  __global const float *raw0, __global const uchar *kinds0,
+                                  __global const float2 *flow,
+                                  __global const float *offset,
+                                  __global const N7V5FrameParameters *frames,
+                                  __global float8 *residual,
+                                  uint4 image, uint4 grid, uint4 window) {
+    const uint x = get_global_id(0), y = get_global_id(1);
+    const uint first = window.z, f = get_global_id(2) + max(1u, first);
+    if (x >= grid.z || y >= grid.w) return;
+    const uint width = image.x, height = image.y;
+    const int2 size = (int2)(width / 2, height / 2);
+    const int2 cell = convert_int2(window.xy + (uint2)(x, y));
+    const uint plane = grid.z * grid.w, pos = y * grid.z + x;
+    const uint out = (f - 1) * plane + pos, shiftIndex = (f - 1) * 2 * plane + pos;
+    const float2 center = convert_float2(cell * 2) + 0.5f;
+    const float2 correction = (float2)(offset[shiftIndex], offset[shiftIndex + plane]);
+    const float2 shift = n7v5_flow_at(flow, f, center.x, center.y, grid.y, grid.x) + correction;
+    const float2 source = convert_float2(cell) + shift * 0.5f;
+    if (!all(isfinite(source)) || any(source < 0.f) || any(source > convert_float2(size - 1))) {
+        residual[out] = (float8)(0.f);
+        return;
+    }
+
+    const uint ref = 2 * (cell.y * width + cell.x);
+    const float4 r = n7v5_motion_cell(raw0, ref, width);
+    int4 valid = n7v5_motion_valid(kinds0, ref, width);
+    const int2 topLeft = convert_int2_rtn(source);
+    const float2 frac = source - convert_float2(topLeft);
+    float4 value = 0.f, variance = 0.f;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            const int2 tap = min(topLeft + (int2)(dx, dy), size - 1);
+            const uint index = (f - first) * width * height + 2 * (tap.y * width + tap.x);
+            const float weight = (dx ? frac.x : 1.f - frac.x) * (dy ? frac.y : 1.f - frac.y);
+            const float4 sample = n7v5_motion_cell(raw, index, width);
+            if (weight > 0.f) valid &= n7v5_motion_valid(kinds, index, width);
+            value += weight * sample;
+            variance += weight * weight * (frames[f].alpha * max(sample, 0.f) + frames[f].beta);
+        }
+    }
+    const uint left = cell.x > 0 ? ref - 2 : ref;
+    const uint right = cell.x + 1 < size.x ? ref + 2 : ref;
+    const uint top = cell.y > 0 ? ref - 2 * width : ref;
+    const uint bottom = cell.y + 1 < size.y ? ref + 2 * width : ref;
+    const float4 dl = r - n7v5_motion_cell(raw0, left, width);
+    const float4 dr = r - n7v5_motion_cell(raw0, right, width);
+    const float4 dt = r - n7v5_motion_cell(raw0, top, width);
+    const float4 db = r - n7v5_motion_cell(raw0, bottom, width);
+    const float4 gradientSq = (dl * dl + dr * dr + dt * dt + db * db) * 0.125f;
+    variance += frames[0].alpha * max(r, 0.f) + frames[0].beta
+             + N7V5_TAYLOR_POS_SIGMA_SQ * gradientSq;
+    residual[out] = (float8)(select((float4)(0.f), value - r, valid),
+                             select((float4)(0.f), sqrt(max(variance, 1e-16f)), valid));
+}
+
+__kernel void n7v5_motion_weight(__global const float8 *residual,
+                                __global float *confidence, __global float *rejected,
+                                uint4 grid) {
+    const uint x = get_global_id(0), y = get_global_id(1), f = get_global_id(2);
+    if (x >= grid.z || y >= grid.w) return;
+    const uint frame = f * grid.z * grid.w, pos = frame + y * grid.z + x;
+    rejected[pos] = 0.f;
+    if (!any(residual[pos].hi > 0.f)) return;
+    float8 sum = 0.f;
+    float peak = 0.f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const uint row = frame + (uint)clamp((int)y + dy, 0, (int)grid.w - 1) * grid.z;
+        for (int dx = -1; dx <= 1; ++dx) {
+            const float8 sample = residual[row + (uint)clamp((int)x + dx, 0, (int)grid.z - 1)];
+            sum += sample;
+            const float4 point = fabs(sample.lo) / max(sample.hi, 1e-8f);
+            peak = max(peak, max(max(point.x, point.y), max(point.z, point.w)));
+        }
+    }
+    // Sum standard deviations because neighbouring warps can share source samples.
+    const float4 z = fabs(sum.lo) / max(sum.hi, 1e-8f);
+    const float mismatch = max(max(z.x, z.y), max(z.z, z.w));
+    // 0.30 comes from the same-exposure vivo HDR Lite EV0 tuning. The sigma
+    // thresholds apply to N7 linear RAW and must not be interpreted as 8-bit variance.
+    const float keep = mix(1.f, 0.30f, smoothstep(4.f, 6.f, mismatch))
+                     * (1.f - smoothstep(6.f, 8.f, mismatch));
+    // Protect the boundary of strongly moving features where signed residuals cancel.
+    const float motionKeep = min(keep, 1.f - smoothstep(6.f, 8.f, peak));
+    rejected[pos] = 1.f - motionKeep;
+    confidence[pos] *= motionKeep;
+}
+
+__kernel void n7v5_reference_mix(__global const float *confidence,
+                                 __global const float *rejected,
+                                 __global float *mixWeight, uint4 grid) {
+    const uint x = get_global_id(0), y = get_global_id(1);
+    if (x >= grid.x || y >= grid.y) return;
+    const uint pos = y * grid.x + x, plane = grid.x * grid.y;
+    uint contributing = 1; // The reference is always present.
+    float motion = 0.f;
+    for (uint f = 0; f < grid.z; ++f) {
+        contributing += confidence[f * plane + pos] > 0.01f;
+        motion = max(motion, rejected[f * plane + pos]);
+    }
+    mixWeight[pos] = motion > 0.5f && contributing < 7 ? 1.f : 0.f;
+}
+
+__kernel void n7v5_drop_map(__global const float *confidence, __global const float *mixWeight,
+                            __global uint *map, uint4 core, uint4 window, uint4 layout) {
+    const uint x = get_global_id(0), y = get_global_id(1);
+    if (x >= core.z || y >= core.w) return;
+    const uint sx = min((core.x + x) * 4 + 2 - window.x, window.z - 1);
+    const uint sy = min((core.y + y) * 4 + 2 - window.y, window.w - 1);
+    const uint pos = sy * window.z + sx, plane = window.z * window.w;
+    uint dropped = 0;
+    for (uint f = 0; f < layout.y; ++f)
+        dropped += !(confidence[f * plane + pos] > 0.01f);
+    const uint single = layout.z ? convert_uint_rte(255.f * clamp(mixWeight[pos], 0.f, 1.f)) : 0;
+    map[(core.y + y) * layout.x + core.x + x] = dropped | (single << 8);
+}
+
+__kernel void n7v5_unfold(__global const float *raw, __global const uchar *kinds,
                         __global const float2 *flow,
                         __global const float *confidence, // [F-1, fh, fw] (support frames)
                         __global const float *offset,
@@ -529,6 +674,7 @@ __kernel void n7v5_unfold(__global const float *raw,
                         __global float *out_MX,
                         __global float *out_MY,
                         __global float *out_C,
+                        __global float *accumulated,
                         N7V5UnfoldParams p) {
     uint2 gid = (uint2)(get_global_id(0), get_global_id(1));
     uint out_w = p.query.z * 2u;
@@ -559,14 +705,26 @@ __kernel void n7v5_unfold(__global const float *raw,
     float wx = xc - (float)(x0_i);
     uint map_plane = map_fh * map_fw;
 
+    const uint first = p.map_org.z, end = p.map_org.w;
+    const uint pos = gid.y * out_w + gid.x;
+    __global float *state = accumulated + (end < F || first != 0u ? 30u * pos : 0u);
     float3 uncensored = (float3)(0.0f), clipping = (float3)(0.0f);
     float3 W0 = (float3)(0.0f), S0 = (float3)(0.0f);
     float3 X0 = (float3)(0.0f), Y0 = (float3)(0.0f);
     float3 W1 = (float3)(0.0f), S1 = (float3)(0.0f);
     float3 X1 = (float3)(0.0f), Y1 = (float3)(0.0f);
+    if (first != 0u) {
+        uncensored = vload3(0, state);
+        clipping = vload3(1, state);
+        W0 = vload3(2, state); S0 = vload3(3, state);
+        X0 = vload3(4, state); Y0 = vload3(5, state);
+        W1 = vload3(6, state); S1 = vload3(7, state);
+        X1 = vload3(8, state); Y1 = vload3(9, state);
+    }
 
     float4 m = precision[((gid.y + 1u) / 2u) * (p.query.z + 1u) + (gid.x + 1u) / 2u];
-    for (uint f = 0; f < F; ++f) {
+    for (uint f = first; f < end; ++f) {
+        const uint frame_y = (f - first) * H;
         float2 shift = n7v5_flow_at(flow, f, qx, qy, GH, GW);
         if (f >= 1 && use_fc && use_off) {
             uint ob0 = ((f - 1u) * 2u) * map_plane;
@@ -593,10 +751,12 @@ __kernel void n7v5_unfold(__global const float *raw,
             const int y = by + dy;
             if (y < 0 || y >= (int)H) continue;
             const float oy = (float)y - sy;
-            const uint row = (f * H + (uint)y) * W;
-            const uchar4 flags = interior_x ? vload4(0, kinds + row + x.s0)
+            const uint row = (frame_y + (uint)y) * W;
+            const uchar4 raw_flags = interior_x ? vload4(0, kinds + row + x.s0)
                            : (uchar4)(kinds[row + safe_x.s0], kinds[row + safe_x.s1],
                                       kinds[row + safe_x.s2], kinds[row + safe_x.s3]);
+            const uchar4 flags = (uchar4)(n7v5_kind(raw_flags.x), n7v5_kind(raw_flags.y),
+                                          n7v5_kind(raw_flags.z), n7v5_kind(raw_flags.w));
             const float4 values = interior_x ? vload4(0, raw + row + x.s0)
                            : (float4)(raw[row + safe_x.s0], raw[row + safe_x.s1],
                                       raw[row + safe_x.s2], raw[row + safe_x.s3]);
@@ -634,13 +794,21 @@ __kernel void n7v5_unfold(__global const float *raw,
         }
     }
 
+    if (end < F) {
+        vstore3(uncensored, 0, state);
+        vstore3(clipping, 1, state);
+        vstore3(W0, 2, state); vstore3(S0, 3, state);
+        vstore3(X0, 4, state); vstore3(Y0, 5, state);
+        vstore3(W1, 6, state); vstore3(S1, 7, state);
+        vstore3(X1, 8, state); vstore3(Y1, 9, state);
+        return;
+    }
     const float3 decay = select((float3)(1.0f), exp(-4.0f * uncensored),
                                 uncensored > (float3)(0.25f));
     const float3 acc_W = W0 + W1 * decay, acc_S = S0 + S1 * decay;
     const float3 acc_MX = X0 + X1 * decay, acc_MY = Y0 + Y1 * decay;
 
     uint plane_stride = out_h * out_w;
-    uint pos = gid.y * out_w + gid.x;
     for (uint c = 0; c < 3; ++c) {
         uint idx = c * plane_stride + pos;
         out_W[idx]  = n7v5_f3(acc_W, c);
@@ -1005,7 +1173,7 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
         uint py = ph_idx >> 1;
         uint px = ph_idx & 1u;
         uint r_idx = (gcy * 2u + py) * W + (gcx * 2u + px);
-        uchar rk = kinds[r_idx];
+        uchar rk = n7v5_kind(kinds[r_idx]);
         uint col = n7v5_u4(p.cfa, ph_idx);
         aux[k] = (rk <= 2) ? ((raw[r_idx] - n7v5_f3(base_rgb, col)) / amp) : 0.0f;
     }
@@ -1042,7 +1210,7 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
             conf_f = confidence[(f - 1u) * map_plane + mpos];
         }
         support += avail_col * conf_f;
-        rel_sum += clamp(reliability[(f * sh + gcy) * sw + gcx], 0.0f, 1.0f);
+        rel_sum += p.map_dims.w ? 1.0f : clamp(reliability[(f * sh + gcy) * sw + gcx], 0.0f, 1.0f);
     }
 
     float cens_phase[4];

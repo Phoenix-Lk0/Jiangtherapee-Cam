@@ -1,5 +1,7 @@
 """Package an N7 camera-linear raster as a lossless JPEG DNG."""
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 import json
 from math import log2
@@ -8,12 +10,39 @@ import shutil
 import struct
 import sys
 import tempfile
+from time import monotonic, sleep
 
 from PIL import Image, JpegImagePlugin
 import tifffile
 
 import classic_dng_profile as profile
 from lossless_jpeg import encode_rgb16
+
+
+def write_strips(source, output, w, h, rows=64, workers=4):
+    offsets, lengths = [], []
+    def write(strip):
+        offsets.append(output.tell())
+        size = output.write(strip)
+        if size != len(strip):
+            raise OSError("Incomplete compressed N7 strip")
+        lengths.append(size)
+    if workers <= 1 or h <= rows:
+        for y in range(0,h,rows):
+            count = min(rows, h-y)
+            write(encode_rgb16(source.read(count*w*6),w,count))
+        return offsets, lengths
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for y in range(0,h,rows):
+            count = min(rows, h-y)
+            if len(pending) >= workers + 1:
+                write(pending.popleft().result())
+            pending.append(pool.submit(encode_rgb16,source.read(count*w*6),w,count))
+        while pending:
+            write(pending.popleft().result())
+    return offsets, lengths
+
 
 
 def field(kind, *values):
@@ -126,7 +155,7 @@ def lens_metadata(job):
     return b"JCam\0N7Lens\x01" + bytes(cfa) + opcodes
 
 
-def finish(dest, reference, preview, spec, lens_data=b""):
+def finish(dest, reference, preview, spec, lens_data=b"", streamed=None):
     w, h = spec["width"], spec["height"]
     start, black, scale, white = (spec[key] for key in ("offset", "black", "scale", "white"))
     eo_raw = start + w * h * 6
@@ -147,16 +176,26 @@ def finish(dest, reference, preview, spec, lens_data=b""):
     baseline += log2((white - black) / scale * spec.get("renderExposureScale", 1.0))
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         packed = Path(tmp) / dest.name
-        with packed.open("wb") as output, dest.open("rb") as source, preview.open("rb") as jpeg:
+        if streamed:
+            scratch, offsets, lengths = streamed
+            scratch.replace(packed)
+        with packed.open("r+b" if streamed else "wb") as output, dest.open("rb") as source, preview.open("rb") as jpeg:
             output.seek(start)
             source.seek(start)
             rows = 64
-            offsets, lengths = [], []
-            for y in range(0, h, rows):
-                count = min(rows, h - y)
-                strip = encode_rgb16(source.read(count * w * 6), w, count)
-                offsets.append(output.tell())
-                lengths.append(output.write(strip))
+            if streamed:
+                output.seek(0,2)
+                if len(offsets)!=(h+rows-1)//rows or output.tell()!=start+sum(lengths):
+                    raise ValueError("N7 streamed strips incomplete")
+            else:
+                try:
+                    offsets, lengths = write_strips(source, output, w, h, rows)
+                except (RuntimeError, MemoryError):
+                    # A constrained device may lack resources to start worker threads.
+                    source.seek(start)
+                    output.seek(start)
+                    output.truncate()
+                    offsets, lengths = write_strips(source, output, w, h, rows, workers=1)
             preview_start = output.tell()
             private_offset = preview_start + jpeg_size
             if private_offset + (private_offset % 2) + len(lens_data) >= 2**32:
@@ -190,6 +229,8 @@ def write_header(output, w, h, pw, ph, start, black, white, orientation, identit
     main = image_fields(pw, ph, 8, 6, 7, ph, (preview_start,), (jpeg_size,))
     main.update(identity)
     main.update({
+        # Tag 305 is the codec marker used by mobile and desktop readers.
+        270: field(2, "JCam 10.1 N7"),
         254: field(4, 1), 274: field(3, orientation), 305: field(2, "JCam N7 V5"),
         330: field(4, 0), 34665: field(4, 0),
         530: field(3, ((1, 1), (2, 1), (2, 2))[subsampling]), 531: field(3, 1),
@@ -218,7 +259,61 @@ def write_header(output, w, h, pw, ph, start, black, white, orientation, identit
     output.write(header)
 
 
+def stream_rows(job):
+    # The producer atomically publishes the count only after a complete tile row.
+    # Source offsets remain in sensor orientation, independently of preview rotation.
+    meta=json.loads((job/"n7-classic.json").read_text())
+    w,h=2*meta["width"],2*meta["height"]
+    rows=64
+    start=16384
+    t=monotonic()
+    deadline=t+180
+    ready=job/"n7-rows"
+    def wait_for(predicate):
+        while not predicate():
+            # Once the spec exists the native producer has joined every writer.
+            # A final marker may have failed under storage pressure. Retry the test
+            # before falling back to full-raster compression in the Java caller.
+            if (job/"n7-dng.json").is_file():
+                if predicate():
+                    break
+                raise OSError("Missing N7 raster completion marker")
+            if monotonic()>deadline:
+                raise TimeoutError("N7 raster producer timed out")
+            sleep(.035)
+    scratch=job/"stream.part"
+    offsets,lengths=[],[]
+    next_y=0
+    elapsed=0
+    with scratch.open("wb") as out:
+        out.seek(start)
+        while next_y<h:
+            wait_for(lambda: ready.is_file() and int(ready.read_text())>next_y)
+            end=int(ready.read_text())
+            if end>h or (end!=h and end%rows):
+                raise ValueError("Bad N7 row count")
+            begin=monotonic()
+            with (job/"result.dng").open("rb") as source:
+                source.seek(start+w*next_y*6)
+                more,sizes=write_strips(source,out,w,end-next_y,rows,workers=3)
+            offsets.extend(more)
+            lengths.extend(sizes)
+            next_y=end
+            elapsed+=monotonic()-begin
+    wait_for((job/"n7-dng.json").is_file)
+    spec=json.loads((job/"n7-dng.json").read_text())
+    if (w,h,start)!=(spec["width"],spec["height"],spec["offset"]):
+        raise ValueError("N7 raster spec changed")
+    print("N7_STREAM",len(offsets),"strips activeMs",round(1000*elapsed),flush=True)
+    return spec,(scratch,offsets,lengths)
+
+
 if __name__ == "__main__":
-    job = Path(sys.argv[1])
-    spec = json.loads((job / "n7-dng.json").read_text(encoding="utf-8"))
-    finish(job / "result.dng", job / "0.dng", job / "dng-preview.jpg", spec, lens_metadata(job))
+    job=Path(sys.argv[1])
+    streamed=None
+    if (job/"n7-stream").is_file():
+        spec,streamed=stream_rows(job)
+    else:
+        (job/"stream.part").unlink(missing_ok=True)
+        spec=json.loads((job/"n7-dng.json").read_text(encoding="utf-8"))
+    finish(job/"result.dng",job/"0.dng",job/"dng-preview.jpg",spec,lens_metadata(job),streamed)

@@ -1,9 +1,9 @@
 package com.prismraw.camera;
 
 import android.content.Context;
+import android.hardware.camera2.CaptureResult;
 import android.graphics.Bitmap;
 import android.graphics.Matrix;
-import android.hardware.camera2.CaptureResult;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Log;
@@ -18,9 +18,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.text.SimpleDateFormat;
 import java.util.Arrays;
-import java.util.Date;
 import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -34,23 +32,60 @@ import java.util.List;
 /** Produces a full-resolution N7 V5 linear DNG and JPEG from the selected RAW frames. */
 final class N7Job {
     private static final String TAG = "JCamN7";
-    private static final String WEIGHTS = "N7-N20 Fast-steered noise-mismatch EMA 24800";
+    private static final String WEIGHTS = "N7-N20 Fast-steered noise-mismatch EMA 197000";
     private static final String[] STAGES = {"setupAndRegistrationMs", "frameCheckMs", "featuresMs",
         "priorMs", "renderMs", "nativeMs", "peakRssKiB", "tiles", "graphCells", "haloCells",
         "frameInferenceMs", "mappedInputs", "copiedInputs", "lookaheadSubmitMs", "registeredFrames",
         "dngRasterWriteMs", "dngClippedSamples", "dngOffset", "dngBlack", "dngScale", "dngWhite",
         "renderExposureScale", "lensShadingMaps", "darktableEv", "meterSamples", "renderCpuMs", "renderWaitMs",
-        "lookaheadWaitMs", "rawUploadMs"};
+        "lookaheadWaitMs", "rawUploadMs", "mappedRawChunks", "prepareWaitMs", "earlyUpload"};
 
     interface Progress { void update(int done, int total); }
 
     private final Progress listener;
     private final File alignmentLog;
-    private Process matcher;
+    private final N7CaptureDiagnostics diagnostics;
+    private Process matcher, packer;
+    private static final boolean COMPACT=loadCompact();
+    private static boolean loadCompact(){
+        try {System.loadLibrary("JCamN7Raw");return true;}
+        catch(LinkageError e){Log.w(TAG,"N7 compact decoder unavailable",e);return false;}
+    }
+    private static native String compactRaw(String path,String prefix);
+    private static native void warmNative(String kernel);
+    private static final java.util.concurrent.atomic.AtomicBoolean preparing=new java.util.concurrent.atomic.AtomicBoolean();
+    private static void warm(File kernel) {
+        if(!preparing.compareAndSet(false,true))return;
+        try{
+            Thread thread=new Thread(()->{
+                try{warmNative(kernel.getPath());}
+                catch(Throwable e){preparing.set(false);Log.w(TAG,"N7 OpenCL warmup",e);}
+            },"n7-opencl-build");
+            thread.start();
+        }catch(RuntimeException | OutOfMemoryError e){preparing.set(false);}
+    }
+    private JSONObject measurements;
+    private Decoded noiseReference;
+    private float[] shotProfile;
+    private int noiseFrames;
+    private boolean measureEnabled;
+    private void finishPreparation() throws Exception {
+        awaitAlignment();
+        if (noiseReference!=null && measurements==null) {
+            measurements=temporalNoise(alignmentLog.getParentFile(),noiseReference,noiseFrames,shotProfile,measureEnabled);
+        }
+    }
+    private void startPacker(Context app,File job) {
+        try{
+            if(!new File(job,"n7-stream").createNewFile())return;
+            packer=JsrSfProcessor.engine(app,job,"n7_dng.py",new File(job,"dng.log")).start();
+        }catch(Exception e){Log.w(TAG,"DNG streaming unavailable",e);new File(job,"n7-stream").delete();}
+    }
     private boolean alignmentReady;
 
-    private N7Job(Progress listener, File job) {
+    private N7Job(Progress listener, File job, N7CaptureDiagnostics diagnostics) {
         this.listener = listener;
+        this.diagnostics = diagnostics;
         alignmentLog = new File(job, "alignment.log");
     }
 
@@ -60,26 +95,48 @@ final class N7Job {
 
     void progress(int done, int total) {
         listener.update(done, total);
-        if (done == 1 || done == total || done % 8 == 0) Log.i(TAG, "Prior tile " + done + "/" + total);
+        if (done == 1 || done == total || done % 8 == 0) {
+            Log.i(TAG, "Prior tile " + done + "/" + total);
+            diagnostics.stage("重建块完成 " + done + "/" + total);
+        }
     }
 
-    static RawStore.Saved merge(Context context, JsrSfBurst capture, int[] selectedIndices, Progress progress,
+    void nativeCheckpoint(String message) { diagnostics.stage(message); }
+
+    static RawStore.Saved merge(Context context, JsrSfBurst capture, int[] selectedIndices,
+                                N7CaptureDiagnostics diagnostics, Progress progress,
                                 Consumer<N7Htp.Fallback> onFallback) throws Exception {
         long started = SystemClock.elapsedRealtime();
+        diagnostics.stage("加载 N7 原生库");
         try {
             System.loadLibrary("JCamN7");
         } catch (UnsatisfiedLinkError error) {
             throw new IOException("无法加载 N7 V5 引擎", error);
         }
         File job = Files.createTempDirectory(context.getCacheDir().toPath(), "n7-").toFile();
-        N7Job worker = new N7Job(progress, job);
+        N7Job worker = new N7Job(progress, job, diagnostics);
         Bitmap bitmap = null;
+        N7Htp.Job htp = null;
         try {
             JsrSfBurst batch = capture.select(selectedIndices);
-            long needed=(long) batch.frames[0].width*batch.frames[0].height*(7*batch.frames.length+30);
+            File kernel = new File(job,"kernels.cl");
+            try(java.io.InputStream source=context.getAssets().open("n7v5/kernels.cl")){
+                Files.copy(source,kernel.toPath());
+            }
+            warm(kernel);
+            N7Htp.prewarm(context,onFallback);
+            long sites=(long)batch.frames[0].width*batch.frames[0].height;
+            // Worst simultaneous usage includes RGB16 raster + lossless strips and JPEG.
+            // If a non-compact frame is encountered a second check runs before fusion.
+            long needed=sites*(COMPACT?Math.max(74,2*batch.frames.length+62):7*batch.frames.length+58);
+            diagnostics.stage("解码 RAW  临时空间可用=" + job.getUsableSpace() + "  预计所需=" + needed + " 字节");
             if(job.getUsableSpace()<needed) throw new IOException("N7 临时存储空间不足");
             Decoded[] inputs;
             try {
+                // Load NumPy, OpenCV and the matcher while LibRaw still decodes the burst.
+                // The child cannot observe incomplete paths or a partial JSON specification.
+                worker.matcher=JsrSfProcessor.engine(context.getApplicationContext(),job,"n7_align.py",
+                                                      worker.alignmentLog).start();
                 inputs = decodeBurst(batch, job);
             } finally {
                 capture.close();
@@ -87,6 +144,8 @@ final class N7Job {
             Decoded first=inputs[0];
             int width=first.width, height=first.height, flip=first.flip;
             int[] phase=first.phase;
+            diagnostics.stage("RAW 准备完成  " + width + "×" + height + "  CFA=" + Arrays.toString(phase)
+                + "  flip=" + flip + "  启动 Classic ARM NEON 配准");
             float[] noise = new float[batch.frames.length * 8];
             boolean measureNoise = temporalNoiseEnabled(context);
             noiseProfile(batch, noise);
@@ -96,7 +155,11 @@ final class N7Job {
                     throw new IOException("连拍 RAW 的尺寸或方向发生变化");
                 if(!Arrays.equals(phase,next.phase)) throw new IOException("连拍 RAW 的 CFA 发生变化");
             }
-            worker.startAlignment(context.getApplicationContext(), batch, inputs, color, job, measureNoise);
+            int compact=0;
+            for(int i=1;i<inputs.length;i++)if(new File(job,i+".levels").isFile())++compact;
+            diagnostics.stage("N7 紧凑辅助帧="+compact+" / "+(inputs.length-1));
+            if(job.getUsableSpace()<sites*52)throw new IOException("N7 DNG 及预览所需的剩余空间不足");
+            publishAlignment(batch, inputs, color, job, measureNoise);
             long inputMs = SystemClock.elapsedRealtime() - started;
             boolean rotate = flip == 5 || flip == 6;
             int jpegWidth = 2 * (rotate ? height : width);
@@ -104,21 +167,36 @@ final class N7Job {
             Log.i(TAG, "Input ready: " + batch.frames.length + " x " + width + "x" + height + " in " + inputMs + " ms");
             bitmap = Bitmap.createBitmap(jpegWidth, jpegHeight, Bitmap.Config.ARGB_8888);
             long acceleratorStart = SystemClock.elapsedRealtime();
-            N7Htp.Job htp = N7Htp.openJob(context, onFallback);
-            File kernel = new File(job, "kernels.cl");
-            try (java.io.InputStream source = context.getAssets().open("n7v5/kernels.cl")) {
-                Files.copy(source, kernel.toPath());
-            }
+            htp = N7Htp.openJob(context, onFallback);
+            diagnostics.stage("后端 " + htp.backend() + "  跨帧估噪=" + measureNoise);
             long acceleratorMs = SystemClock.elapsedRealtime() - acceleratorStart;
-            JSONObject temporalNoise = worker.temporalNoise(job, first, batch.frames.length, noise, measureNoise);
-            double[] values = worker.runNative(htp, kernel.getPath(), job.getPath(), width, height,
-                flip, phase, noise, color, batch.n7PreviewExposureScale, bitmap, 320);
+            worker.noiseReference=first;
+            worker.noiseFrames=batch.frames.length;
+            worker.shotProfile=noise;
+            worker.measureEnabled=measureNoise;
+            diagnostics.stage("开始原生融合及等待配准");
+            if (diagnostics.enabled()) {
+                try { new File(job, "n7-diagnostics").createNewFile(); }
+                catch (IOException error) { diagnostics.stage("无法启用热力图  " + error); }
+            }
+            if (batch.frames.length<=20 && sites<=16000000L)
+                worker.startPacker(context.getApplicationContext(),job);
+            final N7Htp.Job session=htp;
+            final Bitmap target=bitmap;
+            double[] values=session.fuse(() -> worker.runNative(session,kernel.getPath(),job.getPath(),width,height,
+                flip,phase,noise,color,batch.n7PreviewExposureScale,target,320,batch.artifact,context.getAssets()));
+            JSONObject temporalNoise=worker.measurements;
+            diagnostics.stage("融合噪声系数="+Arrays.toString(noise));
+            htp.releaseAfterFusion();
+            diagnostics.stage("原生融合完成  " + Math.round(values[5]) + " ms  峰值 RSS=" + (long) values[6] + " KiB");
             for (int i = 0; i < inputs.length; i++) {
                 new File(job, i+".f32").delete();
                 new File(job, i+".u8").delete();
                 new File(job, i+".u16").delete();
+                new File(job, i+".levels").delete();
             }
             long previewStart = SystemClock.elapsedRealtime();
+            diagnostics.stage("编码 JPEG 及封装线性 RGB DNG");
             writeDngPreview(job, bitmap, flip);
             long previewMs = SystemClock.elapsedRealtime() - previewStart;
             File encoded = new File(job, "encoded.jpg");
@@ -131,6 +209,7 @@ final class N7Job {
             try {
                 long encodeStart = SystemClock.elapsedRealtime();
                 encodeJpeg(bitmap, encoded, 95);
+                addExif(encoded, new File(job,"0.dng"), batch.results[0]);
                 bitmap.recycle();
                 bitmap = null;
                 try (FileInputStream in = new FileInputStream(encoded);
@@ -139,14 +218,21 @@ final class N7Job {
                 }
                 jpegMs = previewMs + SystemClock.elapsedRealtime() - encodeStart;
                 long waitStart = SystemClock.elapsedRealtime();
-                dng = worker.finishDng(job, pack);
+                try { dng=worker.finishDng(job,pack); }
+                catch(IOException e){
+                    if(pack!=worker.packer || !new File(job,"result.dng").isFile())throw e;
+                    diagnostics.stage("DNG 流式封装失败，使用完整光栅重新封装");
+                    new File(job,"n7-stream").delete();
+                    pack=JsrSfProcessor.engine(context.getApplicationContext(),job,"n7_dng.py",new File(job,"dng-retry.log")).start();
+                    dng=worker.finishDng(job,pack);
+                }
                 dngWaitMs = packLaunchMs + SystemClock.elapsedRealtime() - waitStart;
             } finally {
                 stopProcess(pack);
             }
             long publishStart = SystemClock.elapsedRealtime();
-            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date());
-            String name = "JCam_N7V5_" + stamp + "_" + jpegWidth + "x" + jpegHeight;
+            String name = diagnostics.photoName(jpegWidth, jpegHeight);
+            diagnostics.stage("发布 " + name + ".jpg / .dng");
             RawStore.Saved saved = RawStore.publishFiles(context, new File[]{jpeg, dng}, new String[]{name+".jpg", name+".dng"},
                 new JSONObject().put("capture", WEIGHTS));
             JSONObject metrics = new JSONObject().put("name", name).put("frames", batch.frames.length)
@@ -158,20 +244,48 @@ final class N7Job {
                 .put("previewExposureScale", batch.n7PreviewExposureScale)
                 .put("publishMs", SystemClock.elapsedRealtime() - publishStart)
                 .put("processingMs", SystemClock.elapsedRealtime() - started)
-                .put("networkBackend", htp.backend()).put("weights", WEIGHTS)
+                .put("networkBackend", htp.backend()).put("backendHistory", htp.diagnostics()).put("weights", WEIGHTS)
                 .put("registration", "Classic ARM NEON").put("noisePrior", "ISO calibration")
-                .put("temporalNoise", temporalNoise);
+                .put("temporalNoise", temporalNoise).put("motionDeghost", batch.artifact);
             for (int i = 0; i < STAGES.length; i++) metrics.put(STAGES[i], values[i]);
             Log.i(TAG, metrics.toString());
+            diagnostics.stage(metrics.toString(2));
+            diagnostics.publishHeatmap(new File(job, "n7-drop-map.bin"), flip, name);
             RawStore.audit(context, "n7-processing.json", metrics);
             return saved;
         } catch (OutOfMemoryError error) {
             throw new IOException("内存不足，无法完成 N7 全分辨率输出", error);
         } finally {
+            if (htp != null) htp.releaseAfterFusion();
             if (bitmap != null) bitmap.recycle();
+            stopProcess(worker.packer);
             worker.stopAlignment();
             JsrSfProcessor.deleteJob(job);
         }
+    }
+
+    static void addExif(File encoded, File raw, CaptureResult capture) {
+        try {
+            android.media.ExifInterface out = new android.media.ExifInterface(encoded.getPath());
+            out.setAttribute("Orientation","1"); // rendered bitmap is upright
+            out.setAttribute("Software","JCam 10.1 N7");
+            out.setAttribute("Make", android.os.Build.MANUFACTURER);
+            out.setAttribute("Model",android.os.Build.MODEL);
+            if (capture != null) {
+                Long t=capture.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                Integer iso=capture.get(CaptureResult.SENSOR_SENSITIVITY);
+                Float f=capture.get(CaptureResult.LENS_FOCAL_LENGTH), a=capture.get(CaptureResult.LENS_APERTURE);
+                if (t!=null && t>0) out.setAttribute("ExposureTime",Double.toString(t*1e-9));
+                if (iso!=null && iso>0) out.setAttribute(android.media.ExifInterface.TAG_ISO_SPEED_RATINGS,String.valueOf(iso));
+                if (f!=null && f>0) out.setAttribute("FocalLength",Math.round(f*1000)+"/1000");
+                if (a!=null && a>0) out.setAttribute("FNumber",String.valueOf(a));
+            }
+            try {
+                android.media.ExifInterface ref=new android.media.ExifInterface(raw.getPath());
+                DngGuard.copyTags(out,ref);
+            }catch(Exception e){Log.w(TAG,"Optional RAW EXIF unavailable",e);}
+            out.saveAttributes();
+        }catch(Exception e){Log.w(TAG,"JPEG EXIF unavailable",e);}
     }
 
     private static void encodeJpeg(Bitmap image, File file, int quality) throws IOException {
@@ -202,16 +316,18 @@ final class N7Job {
 
     private Process startDng(Context context, File job, JsrSfBurst batch, int width, int height, double[] nativeMetrics)
             throws Exception {
-        CaptureResult result = batch.results[0];
         JSONObject spec = new JSONObject().put("width", width).put("height", height)
             .put("orientation", batch.orientation)
-            .put("iso", result.get(CaptureResult.SENSOR_SENSITIVITY))
-            .put("exposureNs", result.get(CaptureResult.SENSOR_EXPOSURE_TIME))
-            .put("aperture", result.get(CaptureResult.LENS_APERTURE))
+            .put("iso", batch.results[0].get(CaptureResult.SENSOR_SENSITIVITY))
+            .put("exposureNs", batch.results[0].get(CaptureResult.SENSOR_EXPOSURE_TIME))
+            .put("aperture", batch.results[0].get(CaptureResult.LENS_APERTURE))
             .put("offset", (int) nativeMetrics[17]).put("black", (int) nativeMetrics[18])
             .put("scale", (int) nativeMetrics[19]).put("white", (int) nativeMetrics[20])
             .put("renderExposureScale", nativeMetrics[21]).put("darktableAuto", nativeMetrics[24] > 0);
-        Files.write(new File(job, "n7-dng.json").toPath(), spec.toString().getBytes(StandardCharsets.UTF_8));
+        File tmp=new File(job,"n7-dng.tmp");
+        Files.write(tmp.toPath(), spec.toString().getBytes(StandardCharsets.UTF_8));
+        android.system.Os.rename(tmp.getPath(),new File(job,"n7-dng.json").getPath());
+        if(packer!=null)return packer;
         return JsrSfProcessor.engine(context, job, "n7_dng.py", new File(job, "dng.log")).start();
     }
 
@@ -225,29 +341,32 @@ final class N7Job {
         return new File(job, "result.dng");
     }
 
-    private void startAlignment(Context app, JsrSfBurst batch, Decoded[] inputs, double[] color, File job,
+    private static void publishAlignment(JsrSfBurst batch, Decoded[] inputs, double[] color, File job,
                                 boolean measureNoise) throws Exception {
         Decoded reference = inputs[0];
         Integer iso = batch.results[0].get(CaptureResult.SENSOR_SENSITIVITY);
         JSONArray frameSpecs = new JSONArray();
         for (Decoded frame : inputs) frameSpecs.put(frame.classic);
         JSONObject spec = new JSONObject().put("width", reference.width).put("height", reference.height)
-            .put("iso", iso == null || iso <= 0 ? 100 : iso)
+            .put("iso", iso==null?100:iso)
             .put("cfa", new JSONArray(reference.phase)).put("frames", frameSpecs)
             .put("renderExposureScale", batch.n7PreviewExposureScale)
             .put("measureNoise", measureNoise);
         if (batch.n7AutoEv != null) {
             spec.put("autoEv", batch.n7AutoEv).put("cameraToSrgb", new JSONArray(color));
         }
-        Files.write(new File(job, "n7-classic.json").toPath(), spec.toString().getBytes(StandardCharsets.UTF_8));
-        matcher = JsrSfProcessor.engine(app, job, "n7_align.py", alignmentLog).start();
+        File tmp=new File(job, "n7-classic.tmp");
+        Files.write(tmp.toPath(),spec.toString().getBytes(StandardCharsets.UTF_8));
+        android.system.Os.rename(tmp.getPath(),new File(job,"n7-classic.json").getPath());
     }
 
     void awaitAlignment() throws IOException, InterruptedException {
         if (alignmentReady) return;
         int status = matcher.waitFor();
         if (alignmentLog.length() > 0 && alignmentLog.length() < 64 * 1024) {
-            for (String line : Files.readAllLines(alignmentLog.toPath(), StandardCharsets.UTF_8)) Log.i(TAG, line);
+            List<String> lines = Files.readAllLines(alignmentLog.toPath(), StandardCharsets.UTF_8);
+            for (String line : lines) Log.i(TAG, line);
+            diagnostics.stage("Classic ARM NEON 退出码 " + status + "\n" + String.join("\n", lines));
         }
         if (status != 0) throw new IOException("Classic NEON 配准失败，退出码 " + status);
         alignmentReady = true;
@@ -418,8 +537,17 @@ final class N7Job {
     private static Decoded decodeFrame(JsrSfBurst batch, int index, File job) throws Exception {
         File input = new File(job, index + ".dng");
         try {
-            try (BufferedOutputStream stream = new BufferedOutputStream(new FileOutputStream(input))) {
-                RawStore.writeBurstFrame(batch, index, stream);
+            try(BufferedOutputStream stream=new BufferedOutputStream(new FileOutputStream(input),256*1024)) {
+                RawStore.writeBurstFrame(batch,index,stream);
+            }
+            if(index>0 && COMPACT){
+                String raw=compactRaw(input.getPath(),new File(job,Integer.toString(index)).getPath());
+                if(raw!=null){
+                    JSONObject meta=new JSONObject(raw);
+                    JSONArray p=meta.getJSONArray("phase");
+                    return new Decoded(meta,new int[]{p.getInt(0),p.getInt(1),p.getInt(2),p.getInt(3)},meta.getJSONArray("classic"));
+                }
+                Files.deleteIfExists(new File(job,index+".levels").toPath());
             }
             try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(input, ParcelFileDescriptor.MODE_READ_ONLY)) {
                 long handle = NativeRaw.open(fd.getFd());
@@ -439,6 +567,7 @@ final class N7Job {
     }
 
     native double[] runNative(N7Htp.Job htp, String kernels, String directory, int width, int height, int flip,
-        int[] phase, float[] noise, double[] color, float previewExposureScale, Bitmap bitmap, int cells)
+        int[] phase, float[] noise, double[] color, float previewExposureScale, Bitmap bitmap, int cells, boolean deghost,
+        android.content.res.AssetManager assets)
         throws IOException;
 }

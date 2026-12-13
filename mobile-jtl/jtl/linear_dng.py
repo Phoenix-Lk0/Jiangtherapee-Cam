@@ -1,13 +1,14 @@
 """Decode a DNG LinearRaw raster into ToLeica's linear sRGB working space."""
 
 import math
+import shutil
 import tempfile
 
 import cv2
 import numpy as np
 import tifffile
 
-import highlights
+import capture
 from lossless_jpeg import decode_rgb16
 import sensor
 
@@ -93,7 +94,43 @@ def temperature(xyz):
             return (1 - weight) * mired[index - 1] + weight * mired[index]
 
 
-def working_matrix(tags):
+def placeholder(fm):
+    if fm is None or fm.shape != (3, 3) or not np.isfinite(fm).all():
+        return False
+    sums = fm.sum(1)
+    if np.any(sums <= .01):
+        return False
+    effective = XYZ_SRGB @ adapt(D50, D65) @ (fm * (D50/sums)[:, None])
+    return np.max(np.abs(effective - np.eye(3))) < .05
+
+
+def independent(cm):
+    m = cm @ sensor.SRGB_XYZ
+    sums = m.sum(1)
+    if np.any(sums <= .01) or not np.isfinite(m).all():
+        return False
+    m = m/sums[:, None]
+    return np.linalg.det(m) > 1e-4 and .08 < np.max(np.abs(m-np.eye(3))) < 8
+
+
+def bayer_profile(tags):
+    # LibRaw normally supplies the WB-normalized camera matrix. Rescue
+    # existing files with the same false forward tag as legacy N7 DNGs.
+    if 50964 not in tags or 50728 not in tags:
+        return None
+    try:
+        for code in (50964,50965):
+            if code in tags and not placeholder(values(tags,code).reshape(3,3)):
+                return None
+        if not independent(values(tags,50721).reshape(3,3)):
+            return None
+        matrix, wb = working_matrix(tags, apply_baseline=False)
+        return matrix/wb[None,:]
+    except (ValueError, AttributeError, TypeError, np.linalg.LinAlgError):
+        return None
+
+
+def working_matrix(tags, apply_baseline=True):
     def matrix(code):
         data = values(tags, code)
         return None if data is None else data.reshape(3, 3)
@@ -140,6 +177,9 @@ def working_matrix(tags):
         if neutral.shape != (3,) or np.any(neutral <= 0):
             raise ValueError('Linear DNG: invalid as-shot white balance')
         # Keep the green-channel scale, as in sensor.read and the N7 preview.
+        if (fm is not None and all(placeholder(p[2]) for p in profiles)
+                and independent(cm)):
+            fm = None
         if fm is None:
             white = camera_xyz @ neutral
             transform = adapt(white / white[1], D65) @ camera_xyz * (neutral[1] / white[1])
@@ -147,7 +187,7 @@ def working_matrix(tags):
             reference = np.linalg.inv(individual)
             fm = fm * (D50 / fm.sum(axis=1))[:, None]
             transform = adapt(D50, D65) @ fm @ ((neutral[1] / (reference @ neutral))[:, None] * reference)
-        baseline = float(values(tags, 50730, 0)[0])
+        baseline = float(values(tags, 50730, 0)[0]) if apply_baseline else 0.
         result = (XYZ_SRGB @ transform * 2.0**baseline).astype('f')
         if not np.isfinite(result).all():
             raise ValueError('Linear DNG: invalid color or exposure calibration')
@@ -319,20 +359,19 @@ def normalized_rows(path, page, rect, active, levels, cancelled):
             rgb -= black_x[position % black.shape[0]]
             rgb -= dy[position, None, None]
             rgb *= gain
-            np.clip(rgb, 0, 1, out=rgb)
             yield y0, rgb, rows
         filled = end
     if filled != top + height:
         raise ValueError('Linear DNG: incomplete raster')
 
 
-def recover_region(path, page, rect, bounds, active, levels, wb, cancelled):
+def recover_region(path, page, rect, bounds, active, levels, wb, cancelled, camera=None, near=None):
     top, left, height, width = rect
     first, start, last, stop = bounds
     restored = float_raster((last - first, stop - start, 3))
     # Use the same neighborhood for previews and exports. Large clipped areas
     # are processed in overlapping windows to bound the native scratch space.
-    observed = wb * np.float32(65535)
+    certainty = np.zeros((last-first,stop-start),dtype="u1")
     for y in range(first, last, RECOVERY_CORE):
         for x in range(start, stop, RECOVERY_CORE):
             y1, x1 = min(y + RECOVERY_CORE, last), min(x + RECOVERY_CORE, stop)
@@ -340,14 +379,24 @@ def recover_region(path, page, rect, bounds, active, levels, wb, cancelled):
             ey = min(top + height, y1 + RECOVERY_CONTEXT)
             ex = min(left + width, x1 + RECOVERY_CONTEXT)
             h, w = ey - sy, ex - sx
+            if cancelled():
+                raise InterruptedError("Cancelled")
+            if camera is not None and not near[y-top:y1-top, x-left:x1-left].any():
+                restored[y-first:y1-first, x-start:x1-start] = camera[y-top:y1-top, x-left:x1-left]
+                continue
             patch = np.empty((max(32, h), max(32, w), 3), dtype='f')
-            for offset, rgb, _ in normalized_rows(path, page, (sy, sx, h, w), active, levels, cancelled):
-                patch[offset-sy:offset-sy+len(rgb), :w] = rgb * wb
+            if camera is not None:
+                np.multiply(camera[sy-top:ey-top, sx-left:ex-left], wb, out=patch[:h,:w])
+            else:
+                for offset, rgb, _ in normalized_rows(path, page, (sy, sx, h, w), active, levels, cancelled):
+                    patch[offset-sy:offset-sy+len(rgb), :w] = rgb * wb
             patch[:h, w:] = patch[:h, w-1:w]
             patch[h:] = patch[h-1:h]
-            highlights.recover(patch, wb, observed, cancelled)
+            missing = capture.reconstruct(patch, wb, capture.loss(patch/wb), cancelled)
+            if missing is not None:
+                certainty[y-first:y1-first,x-start:x1-start]=missing[y-sy:y1-sy,x-sx:x1-sx]
             restored[y-first:y1-first, x-start:x1-start] = patch[y-sy:y1-sy, x-sx:x1-sx] / wb
-    return restored
+    return restored, certainty
 
 
 def render_rows(bands, output, rect, matrix, cancelled, progress=None, shade=None):
@@ -392,7 +441,7 @@ def n7_shading(tags, shape):
     return sensor.parse_shading(data[start+4:], shape), np.frombuffer(cfa, 'u1').reshape(2, 2)
 
 
-def read(path, edge, cancelled, progress=None):
+def read(path, edge, cancelled, progress=None, *, info=None):
     try:
         doc = tifffile.TiffFile(path)
     except tifffile.TiffFileError:
@@ -417,6 +466,8 @@ def read(path, edge, cancelled, progress=None):
             return normalized_rows(path, page, rect, active, levels, cancelled)
 
         if getattr(tags.get(50708), 'value', None) in DEVELOPED_MODELS:
+            if info is not None:
+                info['developed'] = True
             render_rows(((y, rgb) for y, rgb, _ in source()), output, rect, matrix, cancelled, progress)
             return oriented(output, orientation), max(width, height)
 
@@ -428,30 +479,54 @@ def read(path, edge, cancelled, progress=None):
             def shade(y, rgb):
                 sensor.shade_rows(rgb, columns, page.imagelength, y, cancelled)
 
-        # Match the recovery engine's 95% shoulder once the source reaches its
-        # white level. Detect from linearized codes, before WB or BaselineExposure.
+        # Use measured codes for support. Camera WB and scene EV are separate.
         white = values(page.tags, 50717, (1 << page.bitspersample) - 1)
-        shoulder = np.ceil(white - .05 / levels[3])
+        shoulder = np.ceil(white - .03 / levels[3])
         first, start, last, stop = top + height, left + width, top, left
         clipped = False
+
+        # A lossless-JPEG strip spans the image width. Reuse the normalized
+        # raster for adjacent recovery tiles and for the reduced preview.
+        camera = None
+        if page.compression != 1:
+            if (th,tw) == (height,width):
+                camera = output
+            elif shutil.disk_usage(tempfile.gettempdir()).free > height*width*24 + 192*1024**2:
+                camera = float_raster((height,width,3))
+        affected = np.zeros((height,width), dtype=bool) if camera is not None else None
 
         def bands():
             nonlocal first, start, last, stop, clipped
             for y, rgb, rows in source():
                 near = ((rows[..., 0] >= shoulder[0]) | (rows[..., 1] >= shoulder[1])
                         | (rows[..., 2] >= shoulder[2]))
+                if camera is not None:
+                    camera[y-top:y-top+len(rgb)] = rgb
+                    affected[y-top:y-top+len(rgb)] = near
                 if near.any():
-                    clipped |= bool(np.any(rows[near] >= white))
+                    clipped = True
                     ys = np.flatnonzero(near.any(axis=1))
                     xs = np.flatnonzero(near.any(axis=0))
                     first, last = min(first, y + ys[0]), max(last, y + ys[-1] + 1)
                     start, stop = min(start, left + xs[0]), max(stop, left + xs[-1] + 1)
                 yield y, rgb
 
-        render_rows(bands(), output, rect, matrix, cancelled, progress, shade)
+        if camera is None:
+            render_rows(bands(), output, rect, matrix, cancelled, progress, shade)
+        else:
+            for y, rgb in bands():
+                if progress: progress(y-top+len(rgb), 2*height)
+
         if clipped:
-            restored = recover_region(path, page, rect, (first, start, last, stop), active, levels, wb, cancelled)
-            if (th, tw) == (height, width):
+            restored, uncertainty = recover_region(path, page, rect, (first, start, last, stop), active, levels, wb, cancelled, camera, affected)
+            if info is not None and uncertainty.any():
+                mask = np.zeros((height,width),dtype="u1")
+                mask[first-top:last-top,start-left:stop-left] = uncertainty
+                info['clipping'] = np.ascontiguousarray(oriented(mask,orientation))
+            if camera is not None:
+                camera[first-top:last-top,start-left:stop-left] = restored
+                del restored, uncertainty, affected
+            elif (th, tw) == (height, width):
                 if maps:
                     sensor.apply_shading(restored, maps, cfa, page.shape[:2], start, first, cancelled)
                 sensor.to_working(restored, matrix, None, cancelled, inplace=True)
@@ -465,6 +540,14 @@ def read(path, edge, cancelled, progress=None):
                         rgb[a-y:b-y, start-left:stop-left] = restored[a-first:b-first]
                     yield y, rgb
 
-            output.fill(0)
-            render_rows(corrected(), output, rect, matrix, cancelled, shade=shade)
+            if camera is None:
+                output.fill(0)
+                render_rows(corrected(), output, rect, matrix, cancelled, shade=shade)
+        if camera is not None:
+            def stored():
+                for y in range(0,height,64):
+                    if cancelled(): raise InterruptedError('Cancelled')
+                    yield y+top, camera[y:y+64]
+            stage = (lambda n,total: progress(height+n,2*height)) if progress else None
+            render_rows(stored(),output,rect,matrix,cancelled,stage,shade)
         return oriented(output, orientation), max(width, height)

@@ -35,6 +35,10 @@ final class JtlWorker implements AutoCloseable {
         app=context.getApplicationContext(); source=input; this.initialProfile=initialProfile; listener=callback;
     }
     void start(){ new Thread(this::run,"JCam local darkroom").start(); }
+    static boolean isJpeg(String mime, String name) {
+        String lowerName = name.toLowerCase(Locale.ROOT);
+        return "image/jpeg".equalsIgnoreCase(mime) || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg");
+    }
     static JSONObject json(Object... pairs){
         JSONObject obj=new JSONObject();
         try { for(int i=0;i<pairs.length;i+=2)obj.put((String)pairs[i],pairs[i+1]); }
@@ -60,7 +64,7 @@ final class JtlWorker implements AutoCloseable {
     static synchronized File install(Context app)throws Exception{
         File base=app.getNoBackupFilesDir(), target=new File(base,"jtl-103-r8-wb"), staging=new File(base,"jtl-103-installing");
         File generation=new File(target,"library-dir"); String libDir=app.getApplicationInfo().nativeLibraryDir;
-        String runtimeVersion="vignette-1-night-isolated\n"+libDir;
+        String runtimeVersion="gallery-fast-5-101\n"+libDir;
         if(generation.isFile()&&runtimeVersion.equals(new String(Files.readAllBytes(generation.toPath()),StandardCharsets.UTF_8)))return target;
         remove(target);
         remove(staging); if(!staging.mkdir())throw new IOException("无法准备本机显影组件");
@@ -109,16 +113,30 @@ final class JtlWorker implements AutoCloseable {
             File runtime=install(app);if(closed)return;
             try(Cursor c=app.getContentResolver().query(source,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
                 if(c!=null&&c.moveToFirst()&&!c.isNull(0))stem=c.getString(0).replaceFirst("(?<=.)\\.[^.]+$","").replaceAll("[^\\p{L}\\p{N}._-]","_"); }
-            stem=stem.substring(0,Math.min(70,stem.length()));File input=new File(job,"input.dng");
+            stem=stem.substring(0,Math.min(70,stem.length()));
+            File input;
             MessageDigest digest=MessageDigest.getInstance("SHA-256");
-            try(InputStream in=app.getContentResolver().openInputStream(source);OutputStream out=new FileOutputStream(input)){
-                if(in==null)throw new IOException("无法打开原片");byte[] buf=new byte[262144];int n;
-                while((n=in.read(buf))!=-1){if(closed)return;out.write(buf,0,n);digest.update(buf,0,n);} }
+            try(InputStream opened=app.getContentResolver().openInputStream(source)){
+                if(opened==null)throw new IOException("无法打开原图");
+                BufferedInputStream in=new BufferedInputStream(opened);
+                in.mark(3);
+                boolean jpeg=in.read()==0xff && in.read()==0xd8 && in.read()==0xff;
+                in.reset();
+                input=new File(job,jpeg?"input.jpg":"input.dng");
+                try(OutputStream out=new FileOutputStream(input)){
+                    byte[] buf=new byte[262144];
+                    for(int n;(n=in.read(buf))!=-1;){
+                        if(closed)return;
+                        out.write(buf,0,n);
+                        digest.update(buf,0,n);
+                    }
+                }
+            }
             StringBuilder hash=new StringBuilder();for(byte b:digest.digest())hash.append(String.format(Locale.ROOT,"%02x",b&255));
             String lib=app.getApplicationInfo().nativeLibraryDir;
             ProcessBuilder pb=new ProcessBuilder(lib+"/libjtlrunner.so","-BusS",runtime+"/jtl/mobile.py",input.getPath()).directory(job);
             Map<String,String> env=pb.environment();env.put("LD_LIBRARY_PATH",runtime+"/links");env.put("JTL_LIB",lib);env.put("JTL_INITIAL_PROFILE",initialProfile);env.put("PYTHONHOME",runtime.getPath());env.put("PYTHONPATH",runtime+"/stdlib.zip:"+runtime+"/python:"+runtime+"/jtl");env.put("HOME",job.getPath());env.put("TMPDIR",job.getPath());env.put("OPENBLAS_NUM_THREADS","1");
-            File cache=new File(app.getCacheDir(),"jtl-preview-v5");cache.mkdirs();env.put("JTL_PREVIEW_CACHE",new File(cache,hash+".npz").getPath());
+            File cache=new File(app.getCacheDir(),"jtl-preview-v9");cache.mkdirs();env.put("JTL_PREVIEW_CACHE",new File(cache,hash+".npz").getPath());
             pb.redirectError(new File(job,"engine.log"));synchronized(this){if(closed)return;process=pb.start();writer=new BufferedWriter(new OutputStreamWriter(process.getOutputStream(),StandardCharsets.UTF_8));}
             try(BufferedReader lines=new BufferedReader(new InputStreamReader(process.getInputStream(),StandardCharsets.UTF_8))){String line;while(!closed&&(line=lines.readLine())!=null){
                 JSONObject e=new JSONObject(line);String type=e.optString("event");Bitmap frame=decode(e,"file"),original=decode(e,"source");

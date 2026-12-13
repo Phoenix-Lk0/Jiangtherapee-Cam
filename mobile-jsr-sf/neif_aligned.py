@@ -99,11 +99,11 @@ def curve(reference, moving, fx, fy):
 
 
 def estimate(width, height, accepted, motion, load, budget=PATCH_BUDGET, pair_budget=PAIR_BUDGET,
-             workers=2):
+             workers=2, *, min_frames=5):
     """Return the independently measured pair curves for each CFA phase."""
     x, y = positions(width, height, budget)
     frames = np.flatnonzero(accepted)
-    if len(frames) < 5 or frames[0] != 0 or not len(x):
+    if len(frames) < max(2, min_frames) or frames[0] != 0 or not len(x):
         return [[] for _ in range(4)]
     targets = frames[1:]
     if len(targets) > pair_budget:

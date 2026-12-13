@@ -33,7 +33,7 @@ final class DngColor {
   if(!recipe.asShotWhiteBalance)neutral=ColorMath.multiply(product(ab,product(cc,cm)),white(t,recipe.tint));
   double[]ref=ColorMath.multiply(individualToReference,neutral);double green=neutral[1];double[]gain=new double[3];for(int i=0;i<3;i++){if(!(ref[i]>0))throw new IllegalArgumentException("无效白平衡");gain[i]=green/ref[i];}
   double[][] f1=matrix(p1.getJSONArray("forward")),f2=matrix(p2.getJSONArray("forward"));
-  if(empty(f1)||empty(f2)){
+  if(empty(f1)||empty(f2)||DngGuard.ignore(f1,f2,cm)){
    double[][] cameraToXyz=ColorMath.inverse(product(ab,product(cc,cm)));
    double[] wp=ColorMath.multiply(cameraToXyz,neutral);
    if(!(wp[0]>0&&wp[1]>0&&wp[2]>0))throw new IllegalArgumentException("无有效 DNG 白点");

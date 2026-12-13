@@ -67,7 +67,7 @@ def cache_camera(image,cancelled):
 def pixels(path,quick,cancelled=lambda:False,progress=None,info=None,quick_edge=640,speed=None):
     kind=path.suffix.lower().lstrip('.')
     if kind == 'dng':
-        decoded = linear_dng.read(path, quick_edge if quick else None, cancelled, progress)
+        decoded = linear_dng.read(path, quick_edge if quick else None, cancelled, progress, info=info)
         if decoded is not None:
             image, native_edge = decoded
             if info is not None:
@@ -77,7 +77,7 @@ def pixels(path,quick,cancelled=lambda:False,progress=None,info=None,quick_edge=
         with raw_core.Reader(path) as raw:
             def retain(image,matrix):
                 info['edge']=max(image.shape[:2]);cached=cache_camera(image,cancelled);info['camera']=(cached,matrix) if cached is not None else None
-            arr=sensor.read(raw,quick,cancelled,progress,quick_edge,speed,retain if info is not None else None);bayer=arr is not None
+            arr=sensor.read(raw,quick,cancelled,progress,quick_edge,speed,retain if info is not None and quick else None,record=info);bayer=arr is not None
             if not bayer:arr=raw.process(quick and max(raw.sizes.height,raw.sizes.width)//2>=quick_edge)
             if info is not None:info.setdefault('edge',max(raw.sizes.height,raw.sizes.width));info['method']='BayerNet' if bayer else 'LibRaw'
         return arr,True
@@ -111,7 +111,11 @@ def pixels(path,quick,cancelled=lambda:False,progress=None,info=None,quick_edge=
         if 'A' in prepared.getbands() or 'transparency' in prepared.info:
             rgba=prepared.convert('RGBA'); background=Image.new('RGB',rgba.size,'white');background.paste(rgba,mask=rgba.getchannel('A'));prepared=background
         if profile:
-            prepared=ImageCms.profileToProfile(prepared,ImageCms.ImageCmsProfile(io.BytesIO(profile)),ImageCms.createProfile('sRGB'),outputMode='RGB')
+            if os.environ.get('JTL_LIB'):
+                from icc_mobile import to_srgb
+                prepared=to_srgb(prepared,profile)
+            else:
+                prepared=ImageCms.profileToProfile(prepared,ImageCms.ImageCmsProfile(io.BytesIO(profile)),ImageCms.createProfile('sRGB'),outputMode='RGB')
         return np.asarray(prepared.convert('RGB')),False
 
 def linear(arr,already):
@@ -131,6 +135,8 @@ class Photo:
     detail:tuple=None
     camera:tuple=None
     preview_master:np.ndarray=None
+    clipping:np.ndarray=None
+    developed:bool=False
 
 def load(path,cancelled=lambda:False):
     path=Path(path);stamp=signature(path);info={};raw=path.suffix.lower().lstrip('.') in RAW
@@ -144,7 +150,7 @@ def load(path,cancelled=lambda:False):
     image=cv2.copyMakeBorder(small,top,th-sh-top,left,tw-sw-left,cv2.BORDER_REPLICATE)
     if signature(path)!=stamp:raise ValueError('照片在读取时已改变，请重新打开。')
     master=arr if info.get('method') in ('BayerNet','Linear RGB') else None
-    return Photo(path,stamp,image,(slice(top,top+sh),slice(left,left+sw)),texture.source_iso(path),info.get('edge',max(height,width))/max(sw,sh),info.get('method','RGB'),camera=info.get('camera'),preview_master=master)
+    return Photo(path,stamp,image,(slice(top,top+sh),slice(left,left+sw)),texture.source_iso(path),info.get('edge',max(height,width))/max(sw,sh),info.get('method','RGB'),camera=info.get('camera'),preview_master=master,clipping=info.get('clipping'),developed=info.get('developed',False))
 
 def prepare(rgb,grade,speed=None):return darkroom.apply(texture.chroma(rgb,grade.chroma,speed),grade)
 
@@ -162,7 +168,7 @@ def normalized_axis(indices, start, size):
     return np.clip((indices.astype('f') + (.5 - start)) * (2. / size) - 1., -1, 1)
 
 
-def prepare_proxy(photo, grade):
+def prepare_proxy(photo, grade, scene=False):
     rgb = photo.proxy
     if grade.vignette:
         ys, xs = photo.crop
@@ -170,7 +176,7 @@ def prepare_proxy(photo, grade):
         x = normalized_axis(np.arange(width), xs.start, xs.stop-xs.start)
         y = normalized_axis(np.arange(height), ys.start, ys.stop-ys.start)
         rgb = darkroom.apply_vignette(rgb, grade.vignette, x, y)
-    return prepare(rgb, grade)
+    return rgb if scene else prepare(rgb, grade)
 
 PREVIEW_EDGES=(256,512,1024,1600)
 

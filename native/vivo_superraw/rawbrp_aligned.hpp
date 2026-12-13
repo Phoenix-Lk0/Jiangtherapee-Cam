@@ -5,6 +5,7 @@
 #include "rawbrp_weights.hpp"
 
 #include <stdexcept>
+#include <utility>
 
 namespace superraw {
 
@@ -52,6 +53,7 @@ public:
     }
 
     const std::vector<uint16_t>& packed_log() const { return fused_; }
+    std::vector<uint16_t> take_packed_log() && { return std::move(fused_); }
 
 private:
     static size_t checked_blocks(int width, int height, int white,

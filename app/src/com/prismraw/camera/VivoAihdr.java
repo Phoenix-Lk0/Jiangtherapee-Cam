@@ -21,6 +21,16 @@ final class VivoAihdr {
 
     private VivoAihdr() {}
 
+    static boolean superRawAvailable(Context context) {
+        File libraries = new File(context.getApplicationInfo().nativeLibraryDir);
+        try (InputStream ignored = context.getAssets().open("vivo-aihdr/legacy-cubic-table.bin")) {
+            return new File(libraries, "libJCamVivoAihdr.so").isFile()
+                    && new File(libraries, "libJCamJsrMatch.so").isFile();
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
     static boolean available(Context context) {
         try (InputStream ignored = context.getAssets().open("vivo-aihdr/sf.brpx")) {
             return new File(context.getApplicationInfo().nativeLibraryDir, "libJCamVivoAihdr.so").isFile();

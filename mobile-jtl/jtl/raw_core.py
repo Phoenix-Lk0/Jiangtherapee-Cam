@@ -22,6 +22,7 @@ def expand_dng(path, destination):
     if status < 0:
         destination.unlink(missing_ok=True)
         raise ValueError('读取 DNG 压缩数据失败')
+    if status: Reader.expanded = (destination, path)
     return destination if status else path
 
 @lru_cache(maxsize=1)
@@ -41,6 +42,8 @@ class Reader:
         self.lib=library();self.check(self.lib.jtl_open(str(self.path) if sys.platform=='win32' else os.fsencode(self.path),ct.byref(self.handle)))
         try:
             info=Metadata();pixels=self.lib.jtl_info(self.handle,ct.byref(info));self.sizes=SimpleNamespace(height=info.height,width=info.width,iheight=info.iheight,iwidth=info.iwidth,left_margin=info.left,top_margin=info.top,flip=info.flip,pixel_aspect=info.aspect)
+            expanded=getattr(Reader,'expanded',None)
+            self.metadata_path=expanded[1] if expanded and expanded[0]==self.path else self.path
             crop=(UInt*4)();self.lib.jtl_crop(self.handle,crop);self.visible_crop=tuple(crop)
             self.color_desc=info.desc;self.raw_pattern=None;self.raw_image_visible=None
             if pixels:

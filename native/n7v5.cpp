@@ -1,23 +1,31 @@
 #include <android/bitmap.h>
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <future>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <vector>
 
+#include "compact.hpp"
+#include <arm_neon.h>
+#include <atomic>
 #include "n7_preview.hpp"
 #include "vivo_aihdr/brpx.hpp"
 #include "n7_dng_raster.hpp"
+#include "n7_reference.hpp"
 #include "n7_render.hpp"
 
 namespace {
@@ -26,7 +34,7 @@ using aihdr::Clock;
 using aihdr::require;
 using Buffer = Brpx::Buffer;
 using U = uint32_t;
-constexpr U MaxFrames = 20, Cells = 320, FrameCells = Cells + 8, Halo = 32;
+constexpr U MaxFrames = 100, Cells = 320, FrameCells = Cells + 8, Halo = 32;
 constexpr U Core = 2 * (Cells - 2 * Halo);
 constexpr float Floor = 1e-6f;
 
@@ -37,7 +45,7 @@ struct Lowpass { U4 image; I4 region, hregion; };
 struct Inputs {
     U4 image, flowGrid, window, query;
     I4 expected;
-    U4 order;
+    U4 order, range;
 };
 struct FrameParameters { F4 alpha, beta, model0, model2; };
 struct Unfold { U4 image, flowGrid, query, origin, cfa; };
@@ -80,6 +88,87 @@ std::vector<T> readFile(const std::string& name, size_t size) {
     require(bool(stream.read(reinterpret_cast<char*>(result.data()), size * sizeof(T))), "Cannot read " + name);
     return result;
 }
+
+class RawBurst {
+public:
+    struct Chunk {
+        U first, end;
+        Buffer values, flags;
+    };
+
+    RawBurst(Brpx& gpu, size_t sites, U frames)
+        : gpu(gpu), sites(sites),
+          chunkFrames(U(std::min<size_t>(20, gpu.rawAllocationBudget() / (sites * sizeof(float))))) {
+        require(chunkFrames > 0, "OpenCL cannot allocate one full-resolution N7 frame");
+        for (U first = 0; first < frames; first += chunkFrames) {
+            const U end = std::min(first + chunkFrames, frames);
+            const size_t plane = sites * (end - first);
+            chunks.push_back({first, end, gpu.hostBuffer(plane * sizeof(float)), gpu.hostBuffer(plane)});
+        }
+    }
+
+    void write(U frame, const void* raw, const void* kinds) {
+        const auto& chunk = chunks[frame / chunkFrames];
+        const size_t offset = (frame - chunk.first) * sites;
+        gpu.write(chunk.values, raw, sites * sizeof(float), offset * sizeof(float));
+        gpu.write(chunk.flags, kinds, sites, offset);
+    }
+
+    // Compact frames are expanded directly into the OpenCL input allocation.
+    // Keep the normal clEnqueueWriteBuffer path for runtimes without host mapping.
+    void upload(const std::string& root, U w, U h, const std::vector<U>& indices) {
+        for (auto& c : chunks) {
+            const size_t n = (c.end-c.first)*sites;
+            auto* dst = static_cast<float*>(gpu.writeMap(c.values, 4*n));
+            auto* flags = static_cast<uint8_t*>(gpu.writeMap(c.flags, n));
+            if (!dst || !flags) {
+                gpu.finishMap(c.values,dst); gpu.finishMap(c.flags,flags);
+                dst=nullptr;flags=nullptr;
+            }
+            auto load = [&](U f) {
+                std::string name=root+"/"+std::to_string(indices[f]);
+                const size_t offset=(f-c.first)*sites;
+                if (access((name+".levels").c_str(),F_OK)==0) {
+                    Mapping sensor(name+".u16",2*sites);
+                    auto levels=readFile<n7::Levels>(name+".levels",1)[0];
+                    if(dst) n7::expand(static_cast<const uint16_t*>(sensor.data),levels,w,h,dst+offset,flags+offset);
+                    else {
+                        std::vector<float> values(sites);std::vector<uint8_t> mask(sites);
+                        n7::expand(static_cast<const uint16_t*>(sensor.data),levels,w,h,values.data(),mask.data());
+                        write(f,values.data(),mask.data());
+                    }
+                } else {
+                    Mapping raw(name+".f32",4*sites), kinds(name+".u8",sites);
+                    if(dst) {
+                        std::memcpy(dst+offset,raw.data,4*sites);
+                        std::memcpy(flags+offset,kinds.data,sites);
+                    } else write(f,raw.data,kinds.data);
+                }
+            };
+            if(!dst){for(U f=c.first;f<c.end;++f)load(f); continue;}
+            try {
+                std::atomic<U> next{c.first};
+                auto worker=[&](){for(;;){U f=next++;if(f>=c.end)break;load(f);}};
+                std::future<void> other;
+                if(c.end-c.first>1) other=std::async(std::launch::async,worker);
+                worker(); if(other.valid())other.get();
+            } catch(...) {
+                gpu.finishMap(c.values,dst);gpu.finishMap(c.flags,flags);throw;
+            }
+            gpu.finishMap(c.values,dst);gpu.finishMap(c.flags,flags);
+            gpu.flush();++mappedChunks;
+        }
+    }
+    U mappedChunks=0;
+    const Buffer& reference() const { return chunks.front().values; }
+    const Buffer& referenceFlags() const { return chunks.front().flags; }
+    std::vector<Chunk> chunks;
+
+private:
+    Brpx& gpu;
+    size_t sites;
+    const U chunkFrames;
+};
 
 U4 phaseOrder(U4 cfa) {
     const U values[] = {cfa.x, cfa.y, cfa.z, cfa.w};
@@ -165,8 +254,6 @@ Flow readClassic(const std::string& root, U w, U h, U frames, std::vector<U>& so
     for (size_t f = 0; f < sourceIndices.size(); ++f)
         std::memcpy(result.shifts.data() + f * grid, bytes + frames + sourceIndices[f] * grid * sizeof(Position),
                     grid * sizeof(Position));
-    const size_t plane = size_t(w / 2) * (h / 2);
-    result.reliability.assign(sourceIndices.size() * plane, 1.f);
     fitFlow(result, w, h);
     return result;
 }
@@ -175,7 +262,7 @@ class Inference {
 public:
     Inference(JNIEnv* env, jobject model, U cells)
         : env(env), model(model), cells(cells), frameCells(cells == 32 ? 32 : cells + 8),
-          frame(size_t(frameCells)*frameCells*17), trust(size_t(frameCells)*frameCells),
+          trust(size_t(frameCells)*frameCells),
           offset(2*trust.size()),
           delta(size_t(cells)*cells*16*3) {
         jclass cls = env->GetObjectClass(model);
@@ -193,7 +280,7 @@ public:
         env->DeleteLocalRef(deltaBuffer);
     }
     void checkFrame(const float* input) {
-        auto buffer = wrap(input, frame.size());
+        auto buffer = wrap(input, size_t(frameCells)*frameCells*17);
         run(frameMethod, buffer, trustBuffer, offsetBuffer);
         env->DeleteLocalRef(buffer);
         require(!env->ExceptionCheck(), "N7 V5 FrameCheck failed");
@@ -210,7 +297,7 @@ public:
     size_t auxCount() const { return size_t(cells)*cells*24; }
 
     const U cells, frameCells;
-    std::vector<float> frame, trust, offset, delta;
+    std::vector<float> trust, offset, delta;
 private:
     JNIEnv* env;
     jobject model;
@@ -229,17 +316,33 @@ private:
 class Pipeline {
     struct Prepared {
         U fx, fy, fw, fh;
-        Buffer available, censored, frameInputs;
+        Buffer available, censored;
+        const Buffer* frameInputs;
+        Lowpass lowpass;
+        Inputs args;
+    };
+
+    struct ReferenceMix {
+        U fx, fy, fw, fh;
+        Buffer weights;
+    };
+
+    struct ReferenceCoverage {
+        std::vector<float> weights;
+        Rect patch;
+        bool full;
     };
 
     struct Evidence {
         U fx, fy, fw, fh;
         Buffer available, censored, confidence, offset;
+        std::optional<ReferenceMix> referenceMix;
     };
 
     struct Features {
         Buffer physical, amp, sigma, valid;
         U tensorSlot;
+        std::optional<ReferenceMix> referenceMix;
     };
 
     struct Tensors {
@@ -253,16 +356,30 @@ class Pipeline {
 
 public:
     Pipeline(Brpx& gpu, Inference& net, U width, U height, U4 cfa, const float* noise,
-             const Buffer& raw, const Buffer& kinds, const Flow& registration,
-             const Buffer& flow, const Buffer& reliability)
+             const RawBurst& raw, const Flow& registration,
+             const Buffer& flow, const Buffer& reliability, const float* deghostReference, AAssetManager* assets,
+             std::function<void(const char*)> checkpoint)
         : gpu(gpu), net(net), w(width), h(height), frames(U(registration.accepted.size())),
-          cfa(cfa), order(phaseOrder(cfa)), raw(raw), kinds(kinds),
-          registration(registration), flow(flow), reliability(reliability) {
+          cfa(cfa), order(phaseOrder(cfa)), raw(raw),
+          registration(registration), flow(flow), reliability(reliability), deghostReference(deghostReference),
+          assets(assets), checkpoint(std::move(checkpoint)) {
+        if (this->checkpoint) {
+            const size_t count = size_t((w + 7) / 8) * ((h + 7) / 8);
+            if (frames == 1 && deghostReference) {
+                const std::vector<U> single(count, 255u << 8);
+                dropMap.emplace(gpu.buffer(count * sizeof(U), single.data()));
+            } else {
+                dropMap.emplace(gpu.zeros(count * sizeof(U)));
+            }
+        }
         std::array<float, 4> a{}, b{};
+        FrameParameters frameArgs[MaxFrames];
         for (U f = 0; f < frames; ++f) {
             const float* values = noise + 8 * f;
             alpha[f] = {values[0], values[1], values[2], values[3]};
             beta[f] = {values[4], values[5], values[6], values[7]};
+            const auto& m = registration.affine[f];
+            frameArgs[f] = {alpha[f], beta[f], {m[0], m[1], m[2], m[3]}, {m[4], m[5], 0, 0}};
             for (U p = 0; p < 4; ++p) { a[p] += values[p] / frames; b[p] += values[p+4] / frames; }
         }
         auto rgb = [&](const auto& p) {
@@ -271,8 +388,9 @@ public:
         };
         alphaRgb = rgb(a);
         betaRgb = rgb(b);
+        frameParameters = gpu.buffer(frames * sizeof(FrameParameters), frameArgs);
         guide = floats(size_t(w) * h);
-        gpu.call("n7v5_steer_guide", w, h, raw, guide, U4{w, h, order.y, order.z});
+        gpu.call("n7v5_steer_guide", w, h, raw.reference(), guide, U4{w, h, order.y, order.z});
     }
 
 private:
@@ -289,42 +407,89 @@ private:
         const U sr = std::min(sw, x0 + fw + displacement()), sb = std::min(sh, y0 + fh + displacement());
         const U hy = sy > 4 ? sy - 4 : 0, hb = std::min(sh, sb + 4);
         const U ew = sr - sx, eh = sb - sy;
-        const U4 image{w, h, frames, 0};
+        const U4 image{w, h, frames, registration.reliability.empty() ? 1u : 0u};
         const I4 expected{int(sx), int(sy), int(ew), int(eh)};
-        auto available = floats(frames * 4 * cellPlane), censored = floats(frames * 4 * cellPlane);
-        auto frameInputs = gpu.hostBuffer(size_t(std::max(1u, frames - 1)) * 17 * mapPlane * sizeof(float));
-        {
-            const auto& horizontal = workspace(lowpassHorizontal, size_t(frames) * 8 * ew * (hb - hy));
-            const auto& lowpass = workspace(lowpassVertical, size_t(frames) * 4 * ew * eh);
-            const Lowpass p{image, expected, {int(hy), int(hb-hy), 0, 0}};
-            gpu.dispatch("n7v5_lowpass_h", ew, hb-hy, frames*4, raw, kinds, horizontal, p);
-            gpu.dispatch("n7v5_lowpass_v", ew, eh, frames*4, horizontal, lowpass, p);
-            Inputs args{image, {gw, gh, w, h}, {x0, y0, fw, fh}, {(q.x-fx)/2, (q.y-fy)/2, pw, ph},
-                        expected, order};
-            FrameParameters frameArgs[MaxFrames];
-            for (U f = 0; f < frames; ++f) {
-                const auto& m = registration.affine[f];
-                frameArgs[f] = {alpha[f], beta[f], {m[0], m[1], m[2], m[3]}, {m[4], m[5], 0, 0}};
-            }
-            auto frameParameters = gpu.buffer(frames * sizeof(FrameParameters), frameArgs);
-            gpu.call("n7v5_frame_inputs_f32", fw, fh, raw, kinds, flow, reliability, lowpass,
-                     frameInputs, available, censored, frameParameters, args);
-        }
-        return {fx, fy, fw, fh, std::move(available), std::move(censored), std::move(frameInputs)};
+        if(!fcInput) fcInput.emplace(gpu.hostBuffer(frameInputBytes(size_t(net.frameCells)*net.frameCells)));
+        Prepared p{fx, fy, fw, fh, floats(frames * 4 * cellPlane), floats(frames * 4 * cellPlane),
+                   &*fcInput,
+                   {image, expected, {int(hy), int(hb-hy), 0, 0}},
+                   {image, {gw, gh, w, h}, {x0, y0, fw, fh}, {(q.x-fx)/2, (q.y-fy)/2, pw, ph},
+                    expected, order, {}}};
+        submitFrameInputs(p, raw.chunks.front(), *p.frameInputs);
+        return p;
+    }
+
+    size_t frameInputBytes(size_t plane) const {
+        const U maxFrames = raw.chunks.front().end;
+        return std::max(1u, maxFrames - (raw.chunks.size() == 1 ? 1u : 0u)) * 17 * plane * sizeof(float);
+    }
+
+    void submitFrameInputs(const Prepared& tile, const RawBurst::Chunk& chunk, const Buffer& input) {
+        Lowpass p = tile.lowpass;
+        const U ew = p.region.z, eh = p.region.w, rows = p.hregion.y;
+        const U capacity = raw.chunks.front().end;
+        const U expectedCapacity = capacity + (raw.chunks.size() > 1 ? 1 : 0);
+        const auto& horizontal = workspace(lowpassHorizontal, size_t(capacity) * 8 * ew * rows);
+        const auto& expected = workspace(lowpassVertical, size_t(expectedCapacity) * 4 * ew * eh);
+        const U planes = (chunk.end - chunk.first) * 4;
+        // Keep reference lowpass in the first four planes for every subsequent chunk.
+        const U expectedOffset = chunk.first == 0 ? 0 : 1;
+        p.hregion.z = int(expectedOffset);
+        gpu.dispatch("n7v5_lowpass_h", ew, rows, planes, chunk.values, chunk.flags, horizontal, p);
+        gpu.dispatch("n7v5_lowpass_v", ew, eh, planes, horizontal, expected, p);
+        Inputs args = tile.args;
+        args.range = {chunk.first, chunk.end, expectedOffset, net.frameCells};
+        gpu.call("n7v5_frame_inputs_f32", net.frameCells, net.frameCells, chunk.values, chunk.flags, raw.reference(),
+                 raw.referenceFlags(), flow, reliability, expected, input, tile.available, tile.censored,
+                 frameParameters, args);
     }
 
     Evidence evaluateFrames(Rect q) {
         const auto start = Clock::now();
         auto inputs = prepared ? std::move(*prepared) : prepareFrameInputs(q);
         prepared.reset();
-        auto [confidence, offset] = checkFrames(inputs.frameInputs, inputs.fw, inputs.fh);
+        auto [confidence, offset] = checkFrames(inputs);
+        std::optional<ReferenceMix> mix;
+        if (deghostReference && frames > 1) {
+            const U4 grid{(w + 15) / 16, (h + 15) / 16, inputs.fw, inputs.fh};
+            const auto& residual = workspace(motionResidual, 8ull * (frames - 1) * inputs.fw * inputs.fh);
+            const auto& rejected = workspace(motionRejected, size_t(frames - 1) * inputs.fw * inputs.fh);
+            for (const auto& chunk : raw.chunks) {
+                const U support = chunk.end - std::max(1u, chunk.first);
+                if (!support) continue;
+                gpu.dispatch("n7v5_motion_residual", inputs.fw, inputs.fh, support,
+                             chunk.values, chunk.flags, raw.reference(), raw.referenceFlags(),
+                             flow, offset, frameParameters, residual,
+                             U4{w, h, frames, 0}, grid, U4{inputs.fx / 2, inputs.fy / 2, chunk.first, 0});
+            }
+            gpu.dispatch("n7v5_motion_weight", inputs.fw, inputs.fh, frames - 1, residual, confidence, rejected, grid);
+            auto weights = floats(size_t(inputs.fw) * inputs.fh);
+            gpu.call("n7v5_reference_mix", inputs.fw, inputs.fh, confidence, rejected, weights,
+                     U4{inputs.fw, inputs.fh, frames - 1, 0});
+            mix.emplace(ReferenceMix{inputs.fx, inputs.fy, inputs.fw, inputs.fh, std::move(weights)});
+        }
+        if (dropMap && frames > 1) {
+            // The first evaluation and subsequent lookahead are both submitted in raster order.
+            const U columns = (w + Core - 1) / Core;
+            const U x = (diagnosticTile % columns) * Core, y = (diagnosticTile / columns) * Core;
+            ++diagnosticTile;
+            const U cw = (std::min(Core, w - x) + 7) / 8, ch = (std::min(Core, h - y) + 7) / 8;
+            try {
+                gpu.dispatch("n7v5_drop_map", cw, ch, 1, confidence, mix ? mix->weights : confidence, *dropMap,
+                             U4{x / 8, y / 8, cw, ch}, U4{inputs.fx / 2, inputs.fy / 2, inputs.fw, inputs.fh},
+                             U4{(w + 7) / 8, frames - 1, mix ? 1u : 0u, 0});
+            } catch (const std::exception& error) {
+                __android_log_print(ANDROID_LOG_WARN, "JCamN7", "Drop map: %s", error.what());
+                dropMap.reset();
+            }
+        }
         frameMs += elapsed(start);
         return {inputs.fx, inputs.fy, inputs.fw, inputs.fh, std::move(inputs.available),
-                std::move(inputs.censored), std::move(confidence), std::move(offset)};
+                std::move(inputs.censored), std::move(confidence), std::move(offset), std::move(mix)};
     }
 
-    Features prepareFeatures(Rect q, const Evidence& evidence, U slot) {
-        const auto& [fx, fy, fw, fh, available, censored, confidence, offset] = evidence;
+    Features prepareFeatures(Rect q, Evidence evidence, U slot) {
+        const auto& [fx, fy, fw, fh, available, censored, confidence, offset, mix] = evidence;
         const U pw = q.w / 2, ph = q.h / 2, cellPlane = pw * ph;
         const U x2 = q.w * 2, y2 = q.h * 2, padded = net.cells * 4;
         const U gw = (w + 15) / 16, gh = (h + 15) / 16;
@@ -342,9 +507,14 @@ private:
         }
         gpu.call("n7v5_steer_gradient", q.w + 3, q.h + 3, guide, *steerGradient, U4{w, h, 0, 0}, query);
         gpu.call("n7v5_steer_precision", q.w + 1, q.h + 1, *steerGradient, *steerPrecision, query);
-        const Unfold up{{w, h, frames, 3}, {gw, gh, fw, fh}, query, {fx, fy, 0, 0}, cfa};
-        gpu.call("n7v5_unfold", x2, y2, raw, kinds, flow, confidence, offset, *steerPrecision,
-                 weight, sum, mx, my, clipping, up);
+        Unfold up{{w, h, frames, 3}, {gw, gh, fw, fh}, query, {fx, fy, 0, 0}, cfa};
+        const auto& accumulated = workspace(unfoldState, raw.chunks.size() > 1 ? rgb * 10 : 1);
+        for (const auto& chunk : raw.chunks) {
+            up.origin.z = chunk.first;
+            up.origin.w = chunk.end;
+            gpu.call("n7v5_unfold", x2, y2, chunk.values, chunk.flags, flow, confidence, offset,
+                     *steerPrecision, weight, sum, mx, my, clipping, accumulated, up);
+        }
         auto physical = fill(sum, weight, q);
         auto packed = floats(3*cellPlane), cellAmp = floats(cellPlane), base = floats(3*cellPlane);
         auto amp = floats(cellPlane), sigma = floats(3*cellPlane), valid = gpu.buffer(3*cellPlane);
@@ -354,24 +524,117 @@ private:
         }
         const auto& [stats, aux] = *tensors[slot];
         const Norm norm{{pw, ph, net.cells, net.cells}, {w, h, frames, 1}, {q.x, q.y, (q.x-fx)/2, (q.y-fy)/2},
-                        {fw, fh, 1, 0}, cfa, order, alphaRgb, betaRgb, {1, 1, 1, 0}};
+                        {fw, fh, 1, registration.reliability.empty() ? 1u : 0u},
+                        cfa, order, alphaRgb, betaRgb, {1, 1, 1, 0}};
         gpu.call("n7v5_norm_pack", pw, ph, physical, packed, cellAmp, norm);
         gpu.call("n7v5_norm_base_amp", pw, ph, packed, cellAmp, base, amp, sigma, norm);
         gpu.call("n7v5_norm_statistics_f32", padded, padded, physical, weight, sum, mx, my, clipping, base, amp, stats, norm);
-        gpu.call("n7v5_norm_auxiliary_f32", net.cells, net.cells, raw, kinds, reliability, available, censored,
+        gpu.call("n7v5_norm_auxiliary_f32", net.cells, net.cells, raw.reference(), raw.referenceFlags(),
+                 reliability, available, censored,
                  confidence, physical, base, amp, sigma, aux, valid, norm);
-        return {std::move(physical), std::move(amp), std::move(sigma), std::move(valid), slot};
+        return {std::move(physical), std::move(amp), std::move(sigma), std::move(valid), slot,
+                std::move(evidence.referenceMix)};
+    }
+
+    std::optional<ReferenceCoverage> referenceCoverage(Rect core, const ReferenceMix& mix) {
+        std::vector<float> weights(size_t(mix.fw) * mix.fh);
+        gpu.read(mix.weights, weights.data(), weights.size() * sizeof(float));
+        const int gx = mix.fx / 2, gy = mix.fy / 2;
+        const int left = std::max(0, int(core.x / 2) - gx);
+        const int top = std::max(0, int(core.y / 2) - gy);
+        const int right = std::min(int(mix.fw) - 1, int((core.x + core.w - 1) / 2) - gx);
+        const int bottom = std::min(int(mix.fh) - 1, int((core.y + core.h - 1) / 2) - gy);
+        int minX = right + 1, minY = bottom + 1, maxX = -1, maxY = -1;
+        bool full = true;
+        for (int y = top; y <= bottom; ++y)
+            for (int x = left; x <= right; ++x) {
+                const bool useReference = weights[size_t(y) * mix.fw + x] > 0.f;
+                full &= useReference;
+                if (!useReference) continue;
+                minX = std::min(minX, x); minY = std::min(minY, y);
+                maxX = std::max(maxX, x); maxY = std::max(maxY, y);
+            }
+        if (maxX < minX) return {};
+        if (full) return ReferenceCoverage{{}, core, true};
+        const int patchX = std::max(int(core.x), 2 * (gx + minX));
+        const int patchY = std::max(int(core.y), 2 * (gy + minY));
+        const int patchRight = std::min(int(core.x + core.w), 2 * (gx + maxX + 1));
+        const int patchBottom = std::min(int(core.y + core.h), 2 * (gy + maxY + 1));
+        return ReferenceCoverage{std::move(weights), {U(patchX), U(patchY), U(patchRight - patchX),
+                                                      U(patchBottom - patchY)}, false};
+    }
+
+    n7::ReferencePatch decodeReference(Rect patch) {
+        const auto start = Clock::now();
+        if (checkpoint && !referenceTiles) checkpoint("LCNN-JDD first single-frame decode");
+        auto& decoder = referenceDecoder();
+        n7::ReferencePatch reference(decoder, assets, deghostReference, w, h, patch.x, patch.y,
+                                     patch.x + patch.w, patch.y + patch.h, order.x);
+        referenceMs += elapsed(start);
+        ++referenceTiles;
+        if (checkpoint && referenceTiles == 1) checkpoint(decoder.backend());
+        return reference;
+    }
+
+    std::vector<float> referenceOnly(Rect core) {
+        const auto start = Clock::now();
+        const auto reference = decodeReference(core);
+        std::vector<float> result(size_t(core.w) * core.h * 12);
+        const U stride = 2 * core.w, rows = 2 * core.h;
+        const size_t plane = size_t(stride) * rows;
+        for (U y = 0; y < rows; ++y)
+            for (U x = 0; x < stride; ++x) {
+                const auto single = reference.sample(2 * core.x + x, 2 * core.y + y);
+                for (U c = 0; c < 3; ++c) result[c * plane + y * stride + x] = single[c];
+            }
+        outputMs += elapsed(start);
+        ++priorSkippedTiles;
+        return result;
+    }
+
+    void replaceWithReference(std::vector<float>& result, Rect core, const ReferenceMix& mix,
+                              const ReferenceCoverage& coverage) {
+        const Rect patch = coverage.patch;
+        const auto reference = decodeReference(patch);
+        const int gx = mix.fx / 2, gy = mix.fy / 2;
+        const size_t stride = 2 * core.w, plane = stride * (2 * core.h);
+        // Each Bayer cell covers four output pixels per axis at 2x output size.
+        for (int y = 2 * patch.y; y < int(2 * (patch.y + patch.h)); ++y) {
+            const float* maskRow = coverage.weights.data() + size_t(y / 4 - gy) * mix.fw;
+            const size_t row = size_t(y - 2 * core.y) * stride;
+            for (int x = 2 * patch.x; x < int(2 * (patch.x + patch.w)); ++x) {
+                if (maskRow[x / 4 - gx] <= 0.f) continue;
+                const size_t pos = row + (x - 2 * core.x);
+                const auto single = reference.sample(x, y);
+                for (U c = 0; c < 3; ++c) result[c * plane + pos] = single[c];
+            }
+        }
     }
 
 public:
     std::vector<float> tile(Rect q, Rect core, std::optional<Rect> next = {}, std::optional<Rect> afterNext = {}) {
+        if (deghostReference && frames == 1) return referenceOnly(core);
         auto start = Clock::now();
         auto features = ahead ? std::move(*ahead) : prepareFeatures(q, evaluateFrames(q), 0);
         ahead.reset();
         featureMs += elapsed(start);
         std::optional<Evidence> nextEvidence;
         if (next) nextEvidence.emplace(evaluateFrames(*next));
-        const auto& [physical, amp, sigma, valid, slot] = features;
+        const auto& [physical, amp, sigma, valid, slot, mix] = features;
+        const auto coverage = mix ? referenceCoverage(core, *mix) : std::nullopt;
+        const U nextSlot = 1 - slot;
+        const auto prepareNext = [&, nextSlot] {
+            const auto submitted = Clock::now();
+            ahead.emplace(prepareFeatures(*next, std::move(*nextEvidence), nextSlot));
+            nextEvidence.reset();
+            if (afterNext && frames <= 20) prepared.emplace(prepareFrameInputs(*afterNext));
+            gpu.flush();
+            lookaheadMs += elapsed(submitted);
+        };
+        if (coverage && coverage->full) {
+            if (next) prepareNext();
+            return referenceOnly(core);
+        }
         const auto& [stats, aux] = *tensors[slot];
         start = Clock::now();
         {
@@ -383,17 +646,9 @@ public:
             start = Clock::now();
             std::future<void> lookahead;
             if (next) {
-                const U nextSlot = 1-slot;
                 // The host can queue future OpenCL work while the current tile is on HTP.
                 // Both paths keep their own tensor slot until this submission joins.
-                lookahead = std::async(std::launch::async, [&, nextSlot] {
-                    const auto submitted = Clock::now();
-                    ahead.emplace(prepareFeatures(*next, *nextEvidence, nextSlot));
-                    nextEvidence.reset();
-                    if (afterNext) prepared.emplace(prepareFrameInputs(*afterNext));
-                    gpu.flush();
-                    lookaheadMs += elapsed(submitted);
-                });
+                lookahead = std::async(std::launch::async, prepareNext);
             }
             start = Clock::now();
             net.restore(statsData, auxData);
@@ -419,6 +674,7 @@ public:
         require(!bad, "Nonfinite N7 V5 output");
         std::vector<float> result(rgb);
         gpu.read(output, result.data(), rgb*sizeof(float));
+        if (coverage) replaceWithReference(result, core, *mix, *coverage);
         outputMs += elapsed(start);
         return result;
     }
@@ -426,23 +682,54 @@ public:
     double frameMs = 0, featureMs = 0, priorMs = 0, outputMs = 0, frameInferenceMs = 0, lookaheadMs = 0;
     double lookaheadWaitMs = 0;
     U mappedInputs = 0, copiedInputs = 0;
+    double referenceMs = 0;
+    U referenceTiles = 0, priorSkippedTiles = 0;
+    const char* referenceBackend() const { return referenceDecoder().backend(); }
+    void writeDropMap(const std::string& path) {
+        if (!dropMap) return;
+        const U header[]{(w + 7) / 8, (h + 7) / 8, frames - 1};
+        std::vector<U> map(size_t(header[0]) * header[1]);
+        gpu.read(*dropMap, map.data(), map.size() * sizeof(U));
+        std::ofstream stream(path, std::ios::binary);
+        stream.write(reinterpret_cast<const char*>(header), sizeof(header));
+        stream.write(reinterpret_cast<const char*>(map.data()), map.size() * sizeof(U));
+        require(bool(stream), "Cannot write N7 diagnostic map");
+    }
 private:
     Brpx& gpu;
     Inference& net;
     const U w, h, frames;
     const U4 cfa, order;
-    const Buffer &raw, &kinds;
+    const RawBurst& raw;
     const Flow& registration;
     const Buffer &flow, &reliability;
+    const float* const deghostReference;
+    AAssetManager* const assets;
+    const std::function<void(const char*)> checkpoint;
+    std::optional<Buffer> dropMap;
+    U diagnosticTile = 0;
+    static neural::CompactSession& referenceDecoder() {
+        // On SM8850, LCNN cooperative-matrix pipelines fail to compile and ncnn binds a null handle.
+        static const bool allowCooperativeMatrix = [] {
+            char soc[PROP_VALUE_MAX]{};
+            __system_property_get("ro.soc.model", soc);
+            return std::string_view(soc) != "SM8850";
+        }();
+        // Register Vulkan cleanup before the decoder so weights are freed first.
+        neural::initGpu();
+        static neural::CompactSession decoder(false, allowCooperativeMatrix);
+        return decoder;
+    }
     F4 alpha[MaxFrames], beta[MaxFrames], alphaRgb, betaRgb;
+    std::optional<Buffer> fcInput;
     std::optional<Prepared> prepared;
     std::optional<Features> ahead;
-    Buffer guide{nullptr, nullptr};
+    Buffer guide{nullptr, nullptr}, frameParameters{nullptr, nullptr};
     std::optional<Buffer> steerGradient, steerPrecision;
-    Scratch lowpassHorizontal, lowpassVertical;
+    Scratch lowpassHorizontal, lowpassVertical, motionResidual, motionRejected, unfoldState;
     std::array<Scratch, 5> moments;
     std::array<std::optional<Tensors>, 2> tensors;
-    std::vector<float> frameFallback, statsFallback, auxFallback;
+    std::vector<float> frameFallback, statsFallback, auxFallback, confidenceStore, offsetStore;
 
     static double elapsed(Clock::time_point start) { return 1000 * aihdr::seconds(start); }
     U displacement() const { return U(std::ceil(registration.maxDisplacement)) / 2 + 3; }
@@ -468,38 +755,52 @@ private:
         return fallback.data();
     }
 
-    std::pair<Buffer, Buffer> checkFrames(const Buffer& inputs, U w, U h) {
+    std::pair<Buffer, Buffer> checkFrames(const Prepared& inputs) {
+        const U w = inputs.fw, h = inputs.fh;
         const size_t plane = size_t(w) * h, stride = net.frameCells;
         if (frames == 1) return {floats(1), floats(1)};
-        const size_t count = (frames-1)*17*plane;
-        std::vector<float> confidence((frames-1)*plane), shifts((frames-1)*2*plane);
-        auto inputMap = gpu.mapRead(inputs, count*sizeof(float));
-        const float* all = stage(inputs, inputMap.get(), count, frameFallback);
-        const bool pad = w != stride || h != stride;
-        // Only the valid rectangle is overwritten below; the zero border is shared by all frames.
-        if (pad) {
-            for (U y = 0; y < h; ++y) {
-                auto row = net.frame.data() + y*stride*17;
-                std::fill(row + w*17, row + stride*17, 0.f);
+        const size_t padded=size_t(stride)*stride;
+        confidenceStore.resize((frames-1)*plane);
+        offsetStore.resize((frames-1)*2*plane);
+        auto& confidence=confidenceStore;
+        auto& shifts=offsetStore;
+        std::optional<Buffer> second;
+        if(raw.chunks.size()>1) second.emplace(gpu.hostBuffer(frameInputBytes(padded)));
+        for (size_t group = 0; group < raw.chunks.size(); ++group) {
+            const auto& chunk = raw.chunks[group];
+            const U first = std::max(chunk.first, 1u);
+            const Buffer& current = group % 2 ? *second : *inputs.frameInputs;
+            const size_t count = std::max<size_t>(1, (chunk.end - first) * 17 * padded);
+            auto inputMap = gpu.mapRead(current, count*sizeof(float));
+            const float* all = stage(current, inputMap.get(), count, frameFallback);
+            if (group + 1 < raw.chunks.size()) {
+                submitFrameInputs(inputs, raw.chunks[group+1], group % 2 ? *inputs.frameInputs : *second);
+                gpu.flush();
             }
-            std::fill(net.frame.data() + h*stride*17, net.frame.data() + net.frame.size(), 0.f);
-        }
-        for (U f = 0; f < frames-1; ++f) {
-            if (!registration.accepted[f + 1]) continue;
-            const float* input = all + f*plane*17;
-            if (pad) {
-                for (U y = 0; y < h; ++y)
-                    std::copy_n(input + size_t(y)*w*17, w*17, net.frame.data() + y*stride*17);
-                input = net.frame.data();
-            }
-            const auto start = Clock::now();
-            net.checkFrame(input);
-            frameInferenceMs += elapsed(start);
-            for (U y = 0; y < h; ++y) for (U x = 0; x < w; ++x) {
-                const size_t i = y*w + x, j = y*stride + x;
-                const float c = std::clamp(net.trust[j], 0.f, 1.f);
-                confidence[f*plane+i] = c;
-                for (U p = 0; p < 2; ++p) shifts[(f*2+p)*plane+i] = net.offset[2*j+p];
+            for (U f = first; f < chunk.end; ++f) {
+                if (!registration.accepted[f]) continue;
+                const auto start=Clock::now();
+                net.checkFrame(all+(f-first)*padded*17);
+                frameInferenceMs+=elapsed(start);
+                auto* dst=confidence.data()+(f-1)*plane;
+                auto* sx=shifts.data()+(f-1)*2*plane;
+                auto* sy=sx+plane;
+                for(U y=0;y<h;++y){
+                    size_t i=size_t(y)*w,j=size_t(y)*stride;
+                    U x=0;
+                    for(;x+4<=w;x+=4){
+                        const auto t=vld1q_f32(net.trust.data()+j+x);
+                        auto safe=vbslq_f32(vcltq_f32(t,vdupq_n_f32(0)),vdupq_n_f32(0),t);
+                        safe=vbslq_f32(vcgtq_f32(safe,vdupq_n_f32(1)),vdupq_n_f32(1),safe);
+                        vst1q_f32(dst+i+x,safe);
+                        auto xy=vld2q_f32(net.offset.data()+2*(j+x));
+                        vst1q_f32(sx+i+x,xy.val[0]);vst1q_f32(sy+i+x,xy.val[1]);
+                    }
+                    for(;x<w;x++){
+                        dst[i+x]=std::clamp(net.trust[j+x],0.f,1.f);
+                        sx[i+x]=net.offset[2*(j+x)];sy[i+x]=net.offset[2*(j+x)+1];
+                    }
+                }
             }
         }
         return {floats(confidence.size(), confidence.data()), floats(shifts.size(), shifts.data())};
@@ -546,6 +847,7 @@ std::string jtext(JNIEnv* env, jstring value) {
     return result;
 }
 
+static std::mutex gpuMutex;
 Brpx& gpuEngine(const std::string& kernel) {
     static std::unique_ptr<Brpx> engine;
     if (!engine) {
@@ -553,6 +855,7 @@ Brpx& gpuEngine(const std::string& kernel) {
         const bool adreno = candidate->deviceName().find("Adreno") != std::string::npos;
         const char* options = adreno ? "-cl-std=CL1.2 -DN7V5_NATIVE_EXP" : "-cl-std=CL1.2";
         candidate->build(kernel, {"n7v5_lowpass_h", "n7v5_lowpass_v", "n7v5_frame_inputs_f32",
+            "n7v5_motion_residual", "n7v5_motion_weight", "n7v5_reference_mix", "n7v5_drop_map",
             "n7v5_steer_guide", "n7v5_steer_gradient", "n7v5_steer_precision", "n7v5_unfold",
             "n7v5_fill_downsample", "n7v5_fill_coarsest", "n7v5_fill_upsample", "n7v5_norm_pack", "n7v5_norm_base_amp",
             "n7v5_norm_statistics_f32", "n7v5_norm_auxiliary_f32", "n7v5_apply_residual"}, options);
@@ -602,10 +905,19 @@ private:
 };
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_prismraw_camera_N7Job_warmNative(
+    JNIEnv* env,jclass,jstring kernel){
+    try {
+        std::scoped_lock lock(gpuMutex);
+        gpuEngine(jtext(env,kernel));
+    } catch(const std::exception& e){
+        if(!env->ExceptionCheck())env->ThrowNew(env->FindClass("java/io/IOException"),e.what());
+    }
+}
 extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNative(
     JNIEnv* env, jobject self, jobject model, jstring kernels, jstring directory, jint width, jint height,
     jint flip, jintArray cfa, jfloatArray coefficients, jdoubleArray transform, jfloat previewExposureScale,
-    jobject bitmap, jint cells) {
+    jobject bitmap, jint cells, jboolean deghost, jobject javaAssets) {
     try {
         require(width >= 64 && height >= 64 && !((width | height) & 1) && (cells == Cells || cells == 32),
                 "Unsupported N7 Bayer dimensions");
@@ -627,13 +939,39 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
         const bool sample=bitmap==nullptr;
         Flow motion;
         std::vector<U> sourceIndices;
-        static std::mutex gpuMutex;
+
         std::scoped_lock lock(gpuMutex);
         auto& gpu=gpuEngine(jtext(env,kernels));
         Inference net(env,model,cells);
-        auto input=gpu.buffer(capturedFrames*sites*sizeof(float));
-        auto censor=gpu.buffer(capturedFrames*sites);
-        double uploadMs = 0;
+        double uploadMs=0, prepareWaitMs=0;
+        std::unique_ptr<RawBurst> early;
+        if(!sample) {
+            if(capturedFrames<=20 && sites*capturedFrames<=260000000ULL &&
+               sites*capturedFrames*sizeof(float)<=gpu.rawAllocationBudget()){
+                const auto start=Clock::now();
+                std::vector<U> all;
+                for(U i=0;i<capturedFrames;++i)all.push_back(i);
+                try {
+                    early=std::make_unique<RawBurst>(gpu,sites,capturedFrames);
+                    early->upload(root,w,h,all);
+                }catch(const std::exception& e){
+                    early.reset();
+                    __android_log_print(ANDROID_LOG_WARN,"JCamN7","Defer upload: %s",e.what());
+                }
+                uploadMs+=1000*aihdr::seconds(start);
+            }
+            const auto waiting=Clock::now();
+            auto await=env->GetMethodID(env->GetObjectClass(self),"finishPreparation","()V");
+            require(await!=nullptr,"N7 alignment callback missing");
+            env->CallVoidMethod(self,await);
+            require(!env->ExceptionCheck(),"N7 preparation failed");
+            env->GetFloatArrayRegion(coefficients,0,noiseValues,noise);
+            motion=readClassic(root,w,h,capturedFrames,sourceIndices);
+            prepareWaitMs=1000*aihdr::seconds(waiting);
+        }
+        const bool uploaded=bool(early);
+        if(!early)early=std::make_unique<RawBurst>(gpu,sites,sample?capturedFrames:U(sourceIndices.size()));
+        RawBurst& input=*early;
         if (sample) {
             motion.accepted.assign(capturedFrames,1);
             motion.shifts=readFile<Position>(root+"/flow.f32", capturedFrames*gw*gh);
@@ -641,35 +979,54 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
             fitFlow(motion,w,h);
             Mapping values(root+"/raw.f32", capturedFrames*sites*sizeof(float));
             Mapping kinds(root+"/kinds.u8", capturedFrames*sites);
-            gpu.write(input,values.data,capturedFrames*sites*sizeof(float));
-            gpu.write(censor,kinds.data,capturedFrames*sites);
+            for (U f=0; f<capturedFrames; ++f) {
+                input.write(f, static_cast<const float*>(values.data) + f*sites,
+                            static_cast<const uint8_t*>(kinds.data) + f*sites);
+            }
         } else {
             const auto uploadStarted = Clock::now();
-            for (U f=0; f<capturedFrames; ++f) {
-                const std::string name=root+"/"+std::to_string(f);
-                Mapping raw(name+".f32",sites*sizeof(float)), kinds(name+".u8",sites);
-                gpu.write(input,raw.data,sites*sizeof(float),f*sites*sizeof(float));
-                gpu.write(censor,kinds.data,sites,f*sites);
+            if(!uploaded)input.upload(root,w,h,sourceIndices);
+            else {
+                // Single chunk, increasing source order. Each individual copy is disjoint.
+                auto& chunk=input.chunks.front();
+                for(U f=0;f<sourceIndices.size();++f)if(sourceIndices[f]!=f){
+                    gpu.moveWithin(chunk.values,sourceIndices[f]*sites*4,f*sites*4,sites*4);
+                    gpu.moveWithin(chunk.flags,sourceIndices[f]*sites,f*sites,sites);
+                }
+                chunk.end=U(sourceIndices.size());
             }
-            uploadMs = 1000*aihdr::seconds(uploadStarted);
-            auto await = env->GetMethodID(env->GetObjectClass(self),"awaitAlignment","()V");
-            require(await != nullptr,"N7 alignment callback missing");
-            env->CallVoidMethod(self,await);
-            require(!env->ExceptionCheck(),"Classic NEON registration failed");
-            motion=readClassic(root,w,h,capturedFrames,sourceIndices);
             for (U f=0; f<sourceIndices.size(); ++f) {
                 const U source=sourceIndices[f];
-                if (source == f) continue;
-                // Source indices are increasing, so each whole-frame copy moves downward.
-                std::copy_n(noise+8*source,8,noise+8*f);
-                gpu.moveWithin(input,source*sites*sizeof(float),f*sites*sizeof(float),sites*sizeof(float));
-                gpu.moveWithin(censor,source*sites,f*sites,sites);
+                if (source != f) std::copy_n(noise+8*source,8,noise+8*f);
             }
+            uploadMs += 1000*aihdr::seconds(uploadStarted);
         }
         const double prepare=1000*aihdr::seconds(started);
         auto flow=gpu.buffer(motion.shifts.size()*sizeof(Position),motion.shifts.data());
-        auto reliability=gpu.buffer(motion.reliability.size()*sizeof(float),motion.reliability.data());
-        Pipeline pipeline(gpu,net,w,h,layout,noise,input,censor,motion,flow,reliability);
+        auto reliability=motion.reliability.empty() ? gpu.buffer(sizeof(float))
+            : gpu.buffer(motion.reliability.size()*sizeof(float),motion.reliability.data());
+        std::optional<Mapping> reference;
+        AAssetManager* assets = nullptr;
+        if (deghost == JNI_TRUE) {
+            require(javaAssets, "Missing N7 reference decoder assets");
+            assets = AAssetManager_fromJava(env, javaAssets);
+            require(assets, "Cannot open N7 reference decoder assets");
+            reference.emplace(root + (sample ? "/raw.f32" : "/0.f32"),
+                              (sample ? capturedFrames : 1) * sites * sizeof(float));
+        }
+        std::function<void(const char*)> checkpoint;
+        if (!sample && access((root + "/n7-diagnostics").c_str(), F_OK) == 0) {
+            const auto method = env->GetMethodID(env->GetObjectClass(self), "nativeCheckpoint", "(Ljava/lang/String;)V");
+            require(method, "N7 diagnostic checkpoint callback missing");
+            checkpoint = [=](const char* description) {
+                auto message = env->NewStringUTF(description);
+                if (!message) return;
+                env->CallVoidMethod(self, method, message);
+                env->DeleteLocalRef(message);
+            };
+        }
+        Pipeline pipeline(gpu,net,w,h,layout,noise,input,motion,flow,reliability,
+                          reference ? static_cast<const float*>(reference->data) : nullptr, assets, checkpoint);
         const auto progress=env->GetMethodID(env->GetObjectClass(self),"progress","(II)V");
         const U total=((w+Core-1)/Core)*((h+Core-1)/Core);
         U completed=0;
@@ -684,6 +1041,7 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
                     "Cannot write N7 sample");
             completed=1;
         } else {
+            const bool streamRequested=access((root+"/n7-stream").c_str(),F_OK)==0;
             n7::DngRaster dng(root+"/result.dng", 2*w, 2*h);
             Output output(env,bitmap,2*w,2*h,flip,matrix,calibration);
             std::future<void> rendering;
@@ -718,6 +1076,12 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
                     const auto writeStarted = Clock::now();
                     renderCpuMs += 1000*aihdr::seconds(renderStarted);
                     dng.write(2*core.x,2*core.y,2*core.w,2*core.h,rgb);
+                    if (core.x+core.w==w && streamRequested) {
+                        // Publish only fully written tile rows. Export can fall back after fusion.
+                        const auto tmp=root+"/n7-rows.tmp";
+                        std::ofstream mark(tmp);mark<<2*(core.y+core.h);mark.close();
+                        if(mark) rename(tmp.c_str(),(root+"/n7-rows").c_str());
+                    }
                     dngWriteMs += 1000*aihdr::seconds(writeStarted);
                 });
                 env->CallVoidMethod(self,progress,++completed,total);
@@ -725,6 +1089,15 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
             }
             finishRendering();
             dngClipped=dng.clipped;
+        }
+        if (pipeline.referenceTiles)
+            __android_log_print(ANDROID_LOG_INFO, "JCamN7", "LCNN-JDD backend=%s tiles=%u priorSkipped=%u decodeMs=%.1f",
+                                pipeline.referenceBackend(), pipeline.referenceTiles, pipeline.priorSkippedTiles,
+                                pipeline.referenceMs);
+        try {
+            pipeline.writeDropMap(root + "/n7-drop-map.bin");
+        } catch (const std::exception& error) {
+            __android_log_print(ANDROID_LOG_WARN, "JCamN7", "Drop map: %s", error.what());
         }
         struct rusage resources{};
         getrusage(RUSAGE_SELF,&resources);
@@ -735,7 +1108,7 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
                        dngWriteMs,double(dngClipped),n7::DngRaster::Offset,n7::DngRaster::Black,
                         n7::DngRaster::Scale,n7::DngRaster::White,calibration.exposure,double(calibration.mapCount),
                        calibration.darktableEv,calibration.meterSamples,renderCpuMs,renderWaitMs,
-                       pipeline.lookaheadWaitMs,uploadMs};
+                       pipeline.lookaheadWaitMs,uploadMs,double(input.mappedChunks),prepareWaitMs,double(uploaded)};
         auto result=env->NewDoubleArray(std::size(values));
         env->SetDoubleArrayRegion(result,0,std::size(values),values);
         return result;

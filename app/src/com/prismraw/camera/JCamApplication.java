@@ -6,6 +6,9 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.util.Log;
 import android.widget.Toast;
 import java.io.*;
 import java.net.URL;
@@ -26,6 +29,16 @@ public final class JCamApplication extends Application implements Application.Ac
     private boolean rotating, checked, presented;
     private JSONObject release;
     private String installed;
+
+    @Override protected void attachBaseContext(Context base) {
+        super.attachBaseContext(base);
+        // Let Android schedule OpenMP workers. Some ROMs reject libomp's CPU affinity calls.
+        try {
+            Os.setenv("KMP_AFFINITY", "disabled", true);
+        } catch (ErrnoException e) {
+            Log.w("JCamApplication", "Could not disable OpenMP CPU affinity", e);
+        }
+    }
 
     @Override public void onCreate() {
         super.onCreate();
@@ -51,7 +64,7 @@ public final class JCamApplication extends Application implements Application.Ac
         if (feed.getInt("schema")!=1 || !"JCam".equals(feed.getString("product")) ||
             !"beta".equals(feed.getString("channel"))) throw new JSONException("Unknown channel");
         JSONObject candidate=feed.getJSONObject("release");
-        if (!candidate.getString("version").matches("[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}(-beta)?"))
+        if (!candidate.getString("version").matches("[0-9]{1,6}\\.[0-9]{1,6}(?:\\.[0-9]{1,6})?(-beta)?"))
             throw new JSONException("Invalid release version");
         return candidate;
     }
@@ -119,7 +132,7 @@ public final class JCamApplication extends Application implements Application.Ac
         if(a.isFinishing()||a.isDestroyed()||(supportPanel!=null&&supportPanel.dialog.isShowing()))return;
         final SupportPanel next=new SupportPanel(a,()->{if(supportPanel!=null&&supportPanel.owner==a)supportPanel=null;main.post(this::showNotice);});
         supportPanel=next;next.show();prefs.edit().putString("support-month",java.time.YearMonth.now().toString()).apply();
-        if(checked&&release!=null&&LaunchPolicy.update(installed,release.optString("version"))){next.update(release.optString("title","JCam 更新"),downloadUrl(release));presented=true;}
+        if(checked&&release!=null&&LaunchPolicy.update(installed,release.optString("version"))){next.update(release.optString("title","JCam 10.1 更新"),downloadUrl(release));presented=true;}
     }
     private void showNotice() {
         Activity a=resumed;
@@ -128,7 +141,7 @@ public final class JCamApplication extends Application implements Application.Ac
         if(!checked||presented||release==null||!LaunchPolicy.update(installed,release.optString("version")))return;
         presented=true;
         if(supportPanel!=null&&supportPanel.closing){presented=false;return;}
-        if(supportPanel!=null&&supportPanel.dialog.isShowing()){supportPanel.update(release.optString("title","JCam 更新"),downloadUrl(release));return;}
+        if(supportPanel!=null&&supportPanel.dialog.isShowing()){supportPanel.update(release.optString("title","JCam 10.1 更新"),downloadUrl(release));return;}
         AlertDialog.Builder b=new AlertDialog.Builder(a);
         {
             String title=release.optString("title","");

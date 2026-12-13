@@ -15,7 +15,7 @@ import java.util.concurrent.*;
 
 /** Photo timeline, collections and search. Cells are recycled; pixels stay read-only. */
 public final class GalleryActivity extends Activity {
- private static final int IMPORT_JTL_RAW=812;
+ private static final int IMPORT_JTL_PHOTO=812;
  private final Handler main=new Handler(Looper.getMainLooper());private final ExecutorService io=Executors.newSingleThreadExecutor();
  private GalleryImages images;private FrameLayout root;private LinearLayout content,heading,tools,bottom;private TextView title,subtitle,empty;private ListView list;private Adapter adapter;private EditText search;private LinearLayout developBar;private LinearLayout historyBox;
  private List<GalleryStore.Item>all=Collections.emptyList(),visible=Collections.emptyList();private List<Row>rows=Collections.emptyList();private List<Album>albums=Collections.emptyList();
@@ -65,25 +65,25 @@ public final class GalleryActivity extends Activity {
   button.setBackground(Ui.ripple(this,0xffe9f1ff,12));
   LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(-2,dp(42));
   developBar.addView(button,layout);
-  button.setOnClickListener(v->importJtlRaw());
+  button.setOnClickListener(v->importJtlPhoto());
  }
- private void importJtlRaw(){
+ private void importJtlPhoto(){
   Intent picker=new Intent(Intent.ACTION_OPEN_DOCUMENT)
     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
-  try{startActivityForResult(picker,IMPORT_JTL_RAW);}
+  try{startActivityForResult(picker,IMPORT_JTL_PHOTO);}
   catch(ActivityNotFoundException e){Toast.makeText(this,"未找到可用的文件管理器",Toast.LENGTH_SHORT).show();}
  }
  private List<GalleryStore.Item>selectedItems(){ArrayList<GalleryStore.Item>items=new ArrayList<>();for(GalleryStore.Item item:all)if(selected.contains(item.key()))items.add(item);return items;}
- private void options(){String[]labels={"选择","照片布局","滤镜库","返回相机","JCam 设置"};new AlertDialog.Builder(this).setItems(labels,(d,which)->{if(which==0){selecting=true;renderSelection();}else if(which==1)new AlertDialog.Builder(this).setTitle("照片布局").setItems(new String[]{"按原比例排列","3列","4列"},(dialog,i)->setColumns(new int[]{-1,3,4}[i])).show();else if(which==2)startActivity(new Intent(this,FilterLibraryActivity.class));else if(which==3)Ui.navigate(this,"camera");else Ui.navigate(this,"settings");}).show();}
+ private void options(){String[]labels={"选择","照片布局","滤镜库","返回相机","JCam 10.1 设置"};new AlertDialog.Builder(this).setItems(labels,(d,which)->{if(which==0){selecting=true;renderSelection();}else if(which==1)new AlertDialog.Builder(this).setTitle("照片布局").setItems(new String[]{"按原比例排列","3列","4列"},(dialog,i)->setColumns(new int[]{-1,3,4}[i])).show();else if(which==2)startActivity(new Intent(this,FilterLibraryActivity.class));else if(which==3)Ui.navigate(this,"camera");else Ui.navigate(this,"settings");}).show();}
  private void setColumns(int count){if(count!=-1&&count!=3&&count!=4)return;int pos=list.getFirstVisiblePosition();int first=pos<rows.size()?rows.get(pos).first:0;columns=count;getSharedPreferences("gallery-ui",0).edit().putInt("columns",count).apply();filter();for(int i=0;i<rows.size();i++)if(rows.get(i).title==null){boolean found=false;for(int id:rows.get(i).indices)if(id==first)found=true;if(found){list.setSelection(i);break;}}}
  @Override protected void onActivityResult(int request,int result,Intent data){
   super.onActivityResult(request,result,data);
   if(result!=RESULT_OK)return;
   if(request==811){selected.clear();selecting=false;load();return;}
-  if(request!=IMPORT_JTL_RAW||data==null||data.getData()==null)return;
-  Uri raw=data.getData();
-  startActivity(new Intent(this,ColorActivity.class).setData(raw)
-    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra("source",raw));
+  if(request!=IMPORT_JTL_PHOTO||data==null||data.getData()==null)return;
+  Uri photo=data.getData();
+  startActivity(new Intent(this,ColorActivity.class).setData(photo)
+    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra("source",photo));
  }
  @Override public void onBackPressed(){if(selecting){selecting=false;selected.clear();renderSelection();adapter.notifyDataSetChanged();}else if(!bucket.isEmpty()){bucket="";filter();}else Ui.navigate(this,"camera");}
  private void toggle(GalleryStore.Item item){if(!selected.add(item.key()))selected.remove(item.key());renderSelection();adapter.notifyDataSetChanged();}

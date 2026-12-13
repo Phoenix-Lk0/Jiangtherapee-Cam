@@ -130,7 +130,7 @@ public:
         if (space_to_depth) pack_bayer_tensor<true>(frames, orientation, encode, left, top, size, packed_input);
         else pack_bayer_tensor<false>(frames, orientation, encode, left, top, size, packed_input);
     }
-    std::vector<uint16_t> execute() {
+    cv::Mat execute() {
         for (auto& buffer : scratch) buffer.used = false;
         std::vector<size_t> images;
         images.reserve(shapes.size());
@@ -168,9 +168,14 @@ public:
         }
 
         const Shape final = shapes.back();
-        const auto codes = device.read(scratch[images.back()].buffer,
-                                       {final.width * final.groups(), final.height}, CV_32SC2);
-        return unpack(codes.ptr<uint32_t>());
+        return device.read(scratch[images.back()].buffer,
+                           {final.width * final.groups(), final.height}, CV_32SC2);
+    }
+
+    void decode_crop(const cv::Mat& codes, BayerOrientation orientation, const cv::Rect& crop,
+                     const std::vector<uint16_t>& decode, cv::Mat destination) const {
+        if (depth_to_space) decode_crop<2, 3>(codes, orientation, crop, decode, destination);
+        else decode_crop<1, 1>(codes, orientation, crop, decode, destination);
     }
 
 private:
@@ -197,25 +202,30 @@ private:
         return scratch.size() - 1;
     }
 
-    std::vector<uint16_t> unpack(const uint32_t* codes) const {
-        const Shape packed = shapes.back();
-        std::vector<uint16_t> output(size_t(model_input.height) * model_input.width * 3);
-        for (int y = 0; y < model_input.height; ++y) {
-            for (int x = 0; x < model_input.width; ++x) {
-                const int phase = depth_to_space ? (y % 2) * 2 + x % 2 : 0;
-                const int factor = 1 + depth_to_space;
-                const size_t pixel = (y / factor * packed.width + x / factor) * packed.groups();
-                for (int c = 0; c < 3; ++c) {
-                    const int channel = phase * 3 + c;
-                    const size_t group = (pixel + channel / 4) * 2;
-                    const int shift = (channel % 4) * 8;
-                    const uint32_t lo = (codes[group] >> shift) & 255u;
-                    const uint32_t hi = (codes[group + 1] >> shift) & 255u;
-                    output[(y * model_input.width + x) * 3 + c] = uint16_t(lo | (hi << 8));
+    template<int factor, int groups>
+    void decode_crop(const cv::Mat& codes, BayerOrientation orientation, const cv::Rect& crop,
+                     const std::vector<uint16_t>& decode, cv::Mat& destination) const {
+        const int start_x = orientation.x(crop.x, model_input.width);
+        const int step_x = orientation.flip_x ? -1 : 1;
+        cv::parallel_for_(cv::Range(0, crop.height), [&](const cv::Range& range) {
+            for (int row = range.start; row < range.end; ++row) {
+                const int y = orientation.y(crop.y + row, model_input.height);
+                const auto* source = codes.ptr<uint32_t>(y / factor);
+                auto* output = destination.ptr<uint16_t>(row);
+                for (int col = 0, x = start_x; col < crop.width; ++col, x += step_x) {
+                    const int phase = (y % factor) * factor + x % factor;
+                    const auto* pixel = source + (x / factor) * groups * 2;
+                    for (int c = 0; c < 3; ++c) {
+                        const int channel = phase * 3 + c;
+                        const auto* group = pixel + (channel / 4) * 2;
+                        const int shift = (channel % 4) * 8;
+                        const uint32_t lo = (group[0] >> shift) & 255u;
+                        const uint32_t hi = (group[1] >> shift) & 255u;
+                        output[3 * col + c] = decode[lo | (hi << 8)];
+                    }
                 }
             }
-        }
-        return output;
+        }, 8);
     }
 
     Brpx& device;

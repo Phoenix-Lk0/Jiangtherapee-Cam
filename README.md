@@ -1,4 +1,22 @@
-# Jiangtherapee Cam · JCam
+# Jiangtherapee Cam · JCam 10.1
+
+[下载 Android APK](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/download/v10.1/JCam-10.1.apk) · [更新日志和校验文件](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/tag/v10.1) · [构建指南](BUILD.md)
+
+适用于 Android 10 及以上的 ARM64 设备。版本码 70，基于 8.6.0。请从 Release 的 Assets 下载签名 APK。
+
+- JSR N7 使用 EMA 197000 权重，改进多帧处理、骁龙缓存复用和天玑兼容路径。天玑设备尚待真机验证。
+- JTL 改进 RAW 高光处理，减少亮部发粉，加快导出。
+- 修复部分照片导出后的 EXIF 丢失、方向异常、发灰和红色偏棕问题。
+
+## 源码
+
+- [Java 客户端和 N7](app/src/com/prismraw/camera/) · [相机与界面 Smali](app/smali/com/prismraw/camera/) · [Android 资源](app/res/)
+- [原生处理与推理](native/) · [OpenCL 内核](app/assets/n7v5/kernels.cl) · [JSR-SF](mobile-jsr-sf/) · [JTL](mobile-jtl/jtl/) · [M9](m9/)
+- [发行包清单](source-manifest.json) · [构建核对](docs/BUILD_VALIDATION.json) · [组件声明](third_party/README.md) · [测试](tests/)
+
+10.1 的部分 Android 代码直接在 8.6 发行包上维护，仓库保留对应 Smali。客户端可以从 Java 和 Smali 重建。构建需要官方 APK 提供模型、运行时和沿用的预编译库，包括相机采集桥接库。详见[构建范围](BUILD.md)。
+
+## 历史版本
 
 ## JCam V8
 
@@ -15,7 +33,7 @@ JSR N7 在 RAW 配准后估计噪声，改善长焦暗光下的曝光。点按�
 - 在相册点「开始 JTL 显影」，从系统文件选择器导入一张 RAW。小米 14 已验证松下 RW2 和尼康 NEF。
 - 一瞬加快 RAW 色彩转换，并修复部分 Android 系统上的权限误报。
 
-适用于 Android 10+ ARM64。内部版本为 7.0.0，版本码为 35。[构建说明](BUILD.md#jcam-v7)
+适用于 Android 10+ ARM64。内部版本为 7.0.0，版本码为 35。[构建说明](https://github.com/y-g-jiang/Jiangtherapee-Cam/blob/8678b090634c0dd0e11d93d14178c79ac9f1b541/BUILD.md#jcam-v7)
 
 ## JCAMR6.4.3 · JTL 提速与一瞬兼容性更新
 
@@ -27,7 +45,7 @@ JSR N7 在骁龙设备优先尝试 HTP，在天玑设备优先尝试 NeuroPilot 
 
 JTL 加快 10 位 Linear DNG 导出，并在使用显影回放时再生成分析图。一瞬的 RAW 处理在骁龙优先使用 HTP，在天玑依次尝试 APU、GPU 和 CPU。
 
-此预发布版适用于 Android 10+ ARM64，内部版本为 6.4.3（版本码 31）。R6.4 和 R6.4.1 用户可下载 APK 覆盖安装一次，以启用后续更新提醒。[构建说明](BUILD.md#jcamr643)
+此预发布版适用于 Android 10+ ARM64，内部版本为 6.4.3（版本码 31）。R6.4 和 R6.4.1 用户可下载 APK 覆盖安装一次，以启用后续更新提醒。[构建说明](https://github.com/y-g-jiang/Jiangtherapee-Cam/blob/8678b090634c0dd0e11d93d14178c79ac9f1b541/BUILD.md#jcamr643)
 
 ## code27 历史版本
 
@@ -46,15 +64,3 @@ code27 将 OffLineM9 的 RAW 前后处理接入 JCam，提供一瞬和 JTL 本�
 code27 沿用实测研究版签名，可覆盖同签名研究版。此前公开的 `0.14.0-beta` 使用另一签名，迁移前请先备份要保留的数据。
 
 此前一瞬 code27 APK SHA-256：`778a1c839f75b7916ea0d4f3a0f4ba9652c426e85ff4d72f021293850927787e`。
-
-
-## 源码
-
-仓库可直接查看和修改 Android 客户端与配套源码。code27 的历史版本可从对应 Release 标签下载。
-
-- [Android 相机、图库和三模式界面](app/src/com/prismraw/camera/)
-- [M9 RAW 前后处理](m9/) · [原生移动适配](native/) · [JTL Python 实现](mobile-jtl/jtl/)
-- [JSR‑SF 移动实现及使用的 Classic 2× 模块](mobile-jsr-sf/)
-- [构建说明](BUILD.md) · [运行时与源码身份清单](source-manifest.json) · [组件声明](third_party/README.md)
-
-模型和大型运行时复用此前的一瞬 code27 APK，逐项核对校验值。构建重编译 Java、资源、RAW 和 JSR‑SF 原生适配，并重新打包可编辑的 Python 实现。第三方 SDK 和既有原生库按构建文档复用。

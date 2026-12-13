@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import struct
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,7 +43,27 @@ def measure_noise(job, width, height, accepted, positions):
     start = monotonic()
     from neif_aligned import estimate, fit_profile
 
+    class SparsePlane:
+        # NEIF indexes sparse blocks rather than scanning the entire frame.
+        def __init__(self,codes,levels,mask):
+            self.codes,self.levels,self.mask=codes,levels,mask
+        def __getitem__(self,key):
+            codes=self.codes[key]
+            white=self.levels[4]
+            if self.mask:
+                return np.where(codes>=white,1,np.where(codes==0,2,0)).astype(np.uint8)
+            phase=2*((key//width)&1)+(key&1)
+            black=self.levels[phase]
+            return (codes.astype(np.float32)-black)/(white-black)
+
     def load(frame):
+        path=job/f"{frame}.levels"
+        if path.is_file():
+            levels=np.fromfile(path,dtype="<f4")
+            if levels.size!=5 or not np.isfinite(levels).all() or np.any(levels[:4]>=levels[4]):
+                raise ValueError("Invalid N7 levels")
+            codes=np.memmap(job/f"{frame}.u16",mode="r",dtype="<u2",shape=(width*height,))
+            return SparsePlane(codes,levels,False),SparsePlane(codes,levels,True)
         return (np.memmap(job / f"{frame}.f32", dtype="<f4", mode="r"),
                 np.memmap(job / f"{frame}.u8", dtype="u1", mode="r"))
 
@@ -112,9 +132,36 @@ def prepare_render(job, spec):
                                        lensShadingMaps=4 if opcodes else 0)), flush=True)
 
 
+def motion_grids(aligned, width, height, frames):
+    accepted = np.zeros(frames, dtype=np.uint8)
+    native_x = np.arange((width + 15) // 16, dtype=np.float32) * 16 + 7.5
+    native_y = np.arange((height + 15) // 16, dtype=np.float32) * 16 + 7.5
+    positions = np.zeros((frames, native_y.size, native_x.size, 2), dtype="<f4")
+    pitch = aligned.grid_pitch_2x
+    origin = aligned.grid_origin_2x
+    x, y = (2*native_x - origin) / pitch, (2*native_y - origin) / pitch
+    for result in aligned.frames:
+        f = result.frame_idx
+        if result.rejected:
+            continue
+        if f:
+            positions[f, :, :, 0] = .5 * sample_mesh(result.mesh_src_x_2x, x, y) - native_x[None, :]
+            positions[f, :, :, 1] = .5 * sample_mesh(result.mesh_src_y_2x, x, y) - native_y[:, None]
+        accepted[f] = 1
+    if accepted[0] != 1 or not np.isfinite(positions).all():
+        raise ValueError("Invalid Classic reference or motion field")
+    return accepted, positions
+
+
 def main(job):
     start = monotonic()
-    spec = json.loads((job / "n7-classic.json").read_text(encoding="utf-8"))
+    request = job / "n7-classic.json"
+    while not request.is_file():
+        if monotonic() - start > 180:
+            raise TimeoutError("N7 decoded frames not published")
+        sleep(.012)
+    spec = json.loads(request.read_text(encoding="utf-8"))
+    start = monotonic()
     w, h = spec["width"], spec["height"]
     if (job / "0.dng").is_file():
         prepare_render(job, spec)
@@ -130,14 +177,40 @@ def main(job):
     frames = [np.memmap(job / f"{i}.u16", mode="r", dtype="<u2", shape=(h, w))
               for i in range(len(metas))]
     lookups = []
+    shared={}
     for meta in metas:
+        key=tuple(meta.black)+tuple(meta.span)
+        if key in shared:
+            lookups.append(shared[key])
+            continue
         luts = sensor_luts(meta.black, meta.span)
         lookups.append(tuple(lut if span == work_white else
                             np.rint(lut * (work_white / span)).astype(np.uint16)
                             for lut, span in zip(luts, meta.span)))
 
+        shared[key]=lookups[-1]
+
+    lut_kernel = None
+    if w%2 == 0:
+        try:
+            library = ctypes.CDLL(str(Path(os.environ["JTL_LIB"]) / "libJCamN7Raw.so"))
+            kernel = library.n7_sensor_codes
+            ptr = ctypes.c_void_p
+            kernel.argtypes = [ptr, ptr, ctypes.c_int, ctypes.c_int, ptr, ptr, ptr, ptr]
+            kernel.restype = None
+            if all(v.dtype == np.uint16 and v.shape == (65536,) and v.flags.c_contiguous
+                   for tables in shared.values() for v in tables):
+                lut_kernel = kernel
+        except (AttributeError, OSError):
+            pass
+    print("N7_LUT native", lut_kernel is not None, flush=True)
+
     def load_codes(i):
         codes = np.empty((h, w), dtype=np.uint16)
+        if lut_kernel is not None:
+            lut_kernel(frames[i].ctypes.data, codes.ctypes.data, w, h,
+                       *(v.ctypes.data for v in lookups[i]))
+            return codes
         for phase, lut in enumerate(lookups[i]):
             y, x = divmod(phase, 2)
             codes[y::2, x::2] = lut[frames[i][y::2, x::2]]
@@ -147,23 +220,7 @@ def main(job):
     parameters = registration_parameters(w, h, spec["iso"], work_white)
     aligned, times, _, _, _ = align_frames(
         stage, native, frames, metas, parameters, False, work_white, spec["iso"], load_codes=load_codes)
-    accepted = np.zeros(len(frames), dtype=np.uint8)
-    native_x = np.arange((w + 15) // 16, dtype=np.float32) * 16 + 7.5
-    native_y = np.arange((h + 15) // 16, dtype=np.float32) * 16 + 7.5
-    positions = np.zeros((len(frames), native_y.size, native_x.size, 2), dtype="<f4")
-    pitch = aligned.grid_pitch_2x
-    origin = aligned.grid_origin_2x
-    x, y = (2*native_x - origin) / pitch, (2*native_y - origin) / pitch
-    for result in aligned.frames:
-        f = result.frame_idx
-        if result.rejected:
-            continue
-        if f:
-            positions[f, :, :, 0] = .5 * sample_mesh(result.mesh_src_x_2x, x, y) - native_x[None, :]
-            positions[f, :, :, 1] = .5 * sample_mesh(result.mesh_src_y_2x, x, y) - native_y[:, None]
-        accepted[f] = 1
-    if accepted[0] != 1 or not np.isfinite(positions).all():
-        raise ValueError("Invalid Classic reference or motion field")
+    accepted, positions = motion_grids(aligned, w, h, len(frames))
     write_alignment(job, accepted, positions)
     print("N7_CLASSIC_NEON", json.dumps({
         "accepted": accepted.tolist(), "registrationMs": round(1000 * (monotonic() - start), 2),

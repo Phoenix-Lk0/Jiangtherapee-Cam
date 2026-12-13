@@ -3,12 +3,20 @@
 #include "graph.hpp"
 #include "vst.hpp"
 #include "../vivo_superraw/rawbrp_aligned.hpp"
+#include "../vivo_superraw/rawbrp_consensus.hpp"
+#include "../vivo_superraw/rawbrp_corner_response.hpp"
+#include "../vivo_superraw/rawbrp_frame_statistics.hpp"
+#include "../vivo_superraw/rawbrp_global_guide.hpp"
+#include "../vivo_superraw/rawbrp_homography.hpp"
 #include "../vivo_superraw/rawbrp_sampling.hpp"
+#include "../vivo_superraw/rawbrp_sparse_flow.hpp"
+#include "../vivo_superraw/rawbrp_tone_guide.hpp"
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/video/tracking.hpp>
 
 #include <mutex>
+#include <optional>
 
 extern "C" void jsr_registration_plane(const uint16_t*, int, int, const int32_t*, const int32_t*, uint16_t*);
 
@@ -38,7 +46,7 @@ cv::Mat gamma_gray(const cv::Mat& gray) {
     return result;
 }
 
-cv::Mat registration_guide(const cv::Mat& raw) {
+cv::Mat sample_registration_bayer(const cv::Mat& raw) {
     // Decimate four sensor samples at once so all Bayer phases remain intact.
     cv::Mat small((raw.rows/4)*2, (raw.cols/4)*2, CV_16UC1);
     for (int y = 0; y < small.rows; ++y) {
@@ -46,6 +54,10 @@ cv::Mat registration_guide(const cv::Mat& raw) {
         const auto source = raw.ptr<uint16_t>((y/2)*4+y%2);
         for (int x = 0; x < small.cols; ++x) dest[x] = source[(x/2)*4+x%2];
     }
+    return small;
+}
+
+cv::Mat registration_guide_from_samples(const cv::Mat& small) {
     constexpr int32_t phase_gain[] = {256,256,256,256};
     std::array<int32_t,4096> vst;
     for (size_t i = 0; i < vst.size(); ++i) vst[i] = std::round(4080.f*std::sqrt(i/4095.f));
@@ -56,6 +68,77 @@ cv::Mat registration_guide(const cv::Mat& raw) {
     return guide;
 }
 
+cv::Mat registration_guide(const cv::Mat& raw) {
+    return registration_guide_from_samples(sample_registration_bayer(raw));
+}
+
+void superraw_sparse_flow(const cv::Mat& reference, const cv::Mat& match,
+                          const std::vector<cv::Point2f>& points, std::vector<cv::Point2f>& found,
+                          std::vector<uint8_t>& valid) {
+    std::vector<cv::Mat> reference_pyramid, match_pyramid;
+    const cv::Size window(rawbrp::sparse_flow::side, rawbrp::sparse_flow::side);
+    const int reference_level = cv::buildOpticalFlowPyramid(reference, reference_pyramid, window,
+                                                           rawbrp::sparse_flow::maximum_level, true);
+    const int match_level = cv::buildOpticalFlowPyramid(match, match_pyramid, window,
+                                                       rawbrp::sparse_flow::maximum_level, false);
+    const int max_level = std::min(reference_level, match_level);
+    std::vector<rawbrp::FlowPoint> next(points.size());
+    valid.assign(points.size(), 1);
+    for (int level = max_level; level >= 0; --level) {
+        const auto& a = reference_pyramid[2 * level];
+        const auto& b = match_pyramid[level];
+        const auto& gradients = reference_pyramid[2 * level + 1];
+        const rawbrp::FlowPlane src{a.ptr<uint8_t>(), a.cols, a.rows, int(a.step)};
+        const rawbrp::FlowPlane dst{b.ptr<uint8_t>(), b.cols, b.rows, int(b.step)};
+        cv::parallel_for_(cv::Range(0, int(points.size())), [&](const cv::Range& range) {
+            for (int i = range.start; i < range.end; ++i) {
+                const rawbrp::FlowPoint point{points[i].x, points[i].y};
+                rawbrp::sparse_flow::track_point(src, dst, gradients.ptr<int16_t>(),
+                                                int(gradients.step1()), point, next[i], valid[i],
+                                                level, max_level);
+            }
+        });
+    }
+    found.resize(points.size());
+    for (size_t i = 0; i < next.size(); ++i) found[i] = {next[i].x, next[i].y};
+}
+
+std::optional<cv::Matx33d> estimate_superraw(const cv::Mat& reference, const cv::Mat& match,
+                                             const std::vector<cv::Point2f>& points) {
+    if (points.size() < superraw::kGlobalMinimumTracks) return std::nullopt;
+    std::vector<cv::Point2f> found, tracked_candidate, tracked_reference;
+    std::vector<uint8_t> valid;
+    superraw_sparse_flow(reference, match, points, found, valid);
+    tracked_candidate.reserve(points.size());
+    tracked_reference.reserve(points.size());
+    for (size_t i = 0; i < points.size(); ++i) {
+        if (!valid[i]) continue;
+        tracked_candidate.push_back(found[i]);
+        tracked_reference.push_back(points[i]);
+    }
+    const int tracks = int(tracked_candidate.size());
+    if (tracks < superraw::kGlobalMinimumTracks) return std::nullopt;
+    cv::Matx33d matrix;
+    std::vector<uint8_t> masks(size_t(tracks) * 2);
+    const auto hypot = [](double x, double y) { return std::hypot(x, y); };
+    const int inliers = superraw::projective_consensus(
+        tracked_candidate.data(), tracked_reference.data(), tracks, matrix.val,
+        masks.data(), masks.data() + tracks, hypot, [](double x) { return std::log(x); },
+        [](double x, double y) { return std::pow(x, y); }, [](const int*, const uint8_t*, int) {});
+    if (inliers < 4) return std::nullopt;
+    std::vector<double> scratch(size_t(inliers) * superraw::kGlobalRefineScratchPerPoint);
+    if (!superraw::projective_refit(tracked_candidate.data(), tracked_reference.data(), tracks,
+                                    masks.data(), matrix.val, scratch.data(), hypot)) return std::nullopt;
+    for (double coefficient : matrix.val) {
+        if (!std::isfinite(coefficient)) return std::nullopt;
+    }
+    // The 4/2 guide path maps groups of two Bayer cells to each guide pixel.
+    if (!superraw::prepare_global_homography(matrix.val, 2, tracks)) return std::nullopt;
+    cv::Matx33d inverse;
+    superraw::global_inverse_coefficients(matrix.val, inverse.val);
+    return inverse;
+}
+
 cv::Matx33d estimate(const cv::Mat& reference, const cv::Mat& match, cv::Size full, bool cross) {
     cv::Mat support;
     cv::inRange(reference, 8, cross ? 238 : 255, support);
@@ -64,11 +147,14 @@ cv::Matx33d estimate(const cv::Mat& reference, const cv::Mat& match, cv::Size fu
     const auto identity = cv::Matx33d::eye();
     if (points.size() < 5) return identity;
     std::vector<uint8_t> forward, backward;
-    auto criteria = cv::TermCriteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, .01);
-    cv::calcOpticalFlowPyrLK(reference, match, points, found, forward, cv::noArray(), {19,19}, 3, criteria);
-    cv::calcOpticalFlowPyrLK(match, reference, found, back, backward, cv::noArray(), {19,19}, 3, criteria);
+    const cv::Size window(19, 19);
+    const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS, 20, .01);
+    cv::calcOpticalFlowPyrLK(reference, match, points, found, forward, cv::noArray(),
+                             window, 3, criteria);
+    cv::calcOpticalFlowPyrLK(match, reference, found, back, backward, cv::noArray(),
+                             window, 3, criteria);
     for (size_t i = 0; i < points.size(); ++i) {
-        if (forward[i] && backward[i] && cv::norm(points[i]-back[i]) < .8) {
+        if (forward[i] && backward[i] && cv::norm(points[i] - back[i]) < .8) {
             src.push_back(points[i]);
             dst.push_back(found[i]);
         }
@@ -90,11 +176,6 @@ cv::Matx33d estimate(const cv::Mat& reference, const cv::Mat& match, cv::Size fu
     matrix = scale*matrix*scale.inv();
     return matrix * (1. / matrix(2,2));
 }
-
-struct Timings {
-    double raw_read = 0, registration = 0, packing = 0, model = 0, stitching = 0, cross = 0, merge = 0, output = 0, preview = 0;
-    int tiles = 0;
-};
 
 struct TileAxis {
     int origin, crop, destination, length;
@@ -127,7 +208,8 @@ std::vector<TileAxis> tile_axis(int extent) {
 }
 
 cv::Mat infer(adreno::Graph& model, const std::vector<cv::Mat>& frames, const Request& request,
-              const Group& group, float norm, Timings& time) {
+              const Group& group, float norm, StageTimings& time) {
+    const auto prepare_start = Clock::now();
     const int w = request.width, h = request.height;
     const float a = std::isnan(group.shot_noise) ? request.shot_noise : group.shot_noise;
     const float v = std::isnan(group.read_variance) ? request.read_variance : group.read_variance;
@@ -146,6 +228,7 @@ cv::Mat infer(adreno::Graph& model, const std::vector<cv::Mat>& frames, const Re
     cv::Mat image(h,w,CV_16UC3);
     const auto horizontal = tile_axis(w);
     const auto vertical = tile_axis(h);
+    time.packing += seconds(prepare_start);
     for (const auto& y : vertical) for (const auto& x : horizontal) {
         const auto pack_start = Clock::now();
         model.pack_bayer(frames, orientation, encode, x.origin, y.origin);
@@ -154,18 +237,8 @@ cv::Mat infer(adreno::Graph& model, const std::vector<cv::Mat>& frames, const Re
         const auto output = model.execute();
         time.model += seconds(t);
         t = Clock::now();
-        cv::parallel_for_(cv::Range(0,y.length), [&](const cv::Range& range) {
-            for (int i = range.start; i < range.end; ++i) {
-                auto destination = image.ptr<uint16_t>(y.destination+i)+3*x.destination;
-                const auto source = output.data()+size_t(orientation.y(i+y.crop,Tile))*Tile*3;
-                const int start = orientation.x(x.crop,Tile);
-                const int step = orientation.flip_x ? -3 : 3;
-                for (int j = 0; j < x.length; ++j) {
-                    const auto pixel = source + start*3+j*step;
-                    for (int c = 0; c < 3; ++c) destination[3*j+c] = decode[pixel[c]];
-                }
-            }
-        }, 8);
+        model.decode_crop(output, orientation, {x.crop, y.crop, x.length, y.length}, decode,
+                          image(cv::Rect(x.destination, y.destination, x.length, y.length)));
         time.stitching += seconds(t);
         ++time.tiles;
     }
@@ -310,7 +383,8 @@ Result merge(const std::string& assets, Request request) {
     std::unique_ptr<adreno::Graph> single, multi;
     if (sf) single = std::make_unique<adreno::Graph>(gpu, assets + "/sf.brpx");
     if (mf) multi = std::make_unique<adreno::Graph>(gpu, assets + "/mf.brpx");
-    Timings time;
+    StageTimings time;
+    time.setup = seconds(start);
     const cv::Size size(request.width,request.height);
     std::vector<Brpx::Buffer> aligned;
     std::vector<float> gains{1.f};
@@ -322,10 +396,12 @@ Result merge(const std::string& assets, Request request) {
         auto first = read_raw(group.inputs[0],size);
         time.raw_read += seconds(t);
         if (index == 0 && request.groups.size() > 1) {
+            t = Clock::now();
             auto rgb = gpu.demosaic(first,coefficients(request.cfa));
             previous_green = sample_green(rgb);
             apply_wb(rgb,request.white_balance);
             bayer_reference = gpu.upload(rgb);
+            time.reference_rgb += seconds(t);
         }
         std::vector<cv::Mat> frames{first};
         if (group.inputs.size() > 1) {
@@ -361,10 +437,12 @@ Result merge(const std::string& assets, Request request) {
             apply_wb(rgb,request.white_balance);
             aligned.emplace_back(align_exposure(gpu,index == 1 ? bayer_reference : aligned.back(),rgb,gain));
             if (index == 1) bayer_reference.reset();
-            time.cross += seconds(t);
+            time.exposure_alignment += seconds(t);
         } else {
+            t = Clock::now();
             apply_wb(rgb,request.white_balance);
             aligned.emplace_back(gpu.upload(rgb));
+            time.reference_rgb += seconds(t);
         }
     }
     auto t = Clock::now();
@@ -376,7 +454,7 @@ Result merge(const std::string& assets, Request request) {
     for (size_t i = 0; i < inverse.size(); ++i) inverse[i] = std::exp(i/1024.f)/White;
     float white = write_mosaic(log,request,inverse);
     time.output = seconds(t);
-    return {white, seconds(start), time.model, time.tiles};
+    return {white, seconds(start), time};
 }
 
 namespace {
@@ -393,10 +471,68 @@ cv::Mat pack_bayer(const cv::Mat& raw) {
 }
 
 cv::Mat normalized_guide(const cv::Mat& raw, float exposure) {
-    cv::Mat normalized;
-    raw.convertTo(normalized, CV_16U, 1.f/exposure);
-    cv::min(normalized, .85*White, normalized);
-    return registration_guide(normalized);
+    static_assert(White == superraw::kGlobalGuideWhite);
+    cv::Mat guide(raw.rows / 4, raw.cols / 4, CV_8UC1);
+    const auto& curve = superraw::default_global_guide_curve();
+    const auto scale = superraw::global_guide_exposure(1.f / exposure);
+    cv::parallel_for_(cv::Range(0, guide.rows), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const int row = 4 * y;
+            superraw::global_guide_row(raw.ptr<uint16_t>(row), raw.ptr<uint16_t>(row + 1),
+                                      raw.ptr<uint16_t>(row + 2), raw.ptr<uint16_t>(row + 3),
+                                      guide.cols, scale.data(), curve.data(), guide.ptr<uint8_t>(y));
+        }
+    });
+    return guide;
+}
+
+cv::Mat aligned_guide(const cv::Mat& packed) {
+    cv::Mat guide(packed.rows / 2, packed.cols / 2, CV_8UC1);
+    const auto& curve = superraw::default_global_guide_curve();
+    cv::parallel_for_(cv::Range(0, guide.rows), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const auto* top = packed.ptr<uint16_t>(2 * y);
+            const auto* bottom = packed.ptr<uint16_t>(2 * y + 1);
+            auto* row = guide.ptr<uint8_t>(y);
+            for (int x = 0; x < guide.cols; ++x) {
+                const int offset = 8 * x;
+                unsigned gray = 0;
+                for (int phase = 0; phase < 4; ++phase) {
+                    const int i = offset + phase;
+                    gray += (unsigned(top[i]) + top[i + 4] + bottom[i] + bottom[i + 4] + 2) >> 2;
+                }
+                row[x] = curve[(gray + 2) >> 2];
+            }
+        }
+    });
+    return guide;
+}
+
+std::vector<cv::Point2f> superraw_corner_points(const cv::Mat& guide, size_t exposure_group,
+                                               float reference_gain) {
+    cv::Mat support(guide.size(), CV_8UC1), response(guide.size(), CV_16UC1);
+    superraw::global_dark_support(guide.ptr<uint8_t>(), guide.cols, guide.rows, guide.step[0],
+                                  support.ptr<uint8_t>(), support.step[0]);
+    std::vector<superraw::corner_detail::GradientProducts> gradient(3 * guide.cols);
+    superraw::global_corner_response(guide.ptr<uint8_t>(), guide.cols, guide.rows, guide.step[0],
+                                     response.ptr<uint16_t>(), response.step1(), gradient.data());
+
+    constexpr int maximum_corners = 5000;
+    std::vector<superraw::GlobalCorner> peaks(100000);
+    std::vector<int> order(20000), score_histogram(65536), links(maximum_corners);
+    std::unique_ptr<int[]> heads(new int[guide.total()]);
+    std::vector<superraw::GlobalCornerPoint> coordinates(maximum_corners);
+    const double level = exposure_group <= 3 ? .012 - .0012 * double(exposure_group) : .0084;
+    const float quality = float(level + .005 * double(std::min(reference_gain / 100.f, 1.f)));
+    // The default main-camera 4/2 guide has ten-pixel spacing and eight worker bands.
+    const superraw::GlobalCornerSettings settings{quality, exposure_group == 1 ? 1.f : .45f, 8, 10};
+    const int count = superraw::global_corner_pick(
+        response.ptr<uint16_t>(), support.ptr<uint8_t>(), guide.cols, guide.rows, settings,
+        coordinates.data(), {peaks.data(), order.data(), score_histogram.data(), heads.get(), links.data()});
+    std::vector<cv::Point2f> points;
+    points.reserve(count);
+    for (int i = 0; i < count; ++i) points.emplace_back(coordinates[i].x, coordinates[i].y);
+    return points;
 }
 
 cv::Mat warp_packed(const cv::Mat& source, const cv::Matx33d& transform,
@@ -421,31 +557,6 @@ cv::Mat warp_packed(const cv::Mat& source, const cv::Matx33d& transform,
 
 // Portable overlap confidence until the original local-DR-loss producer is
 // translated. Only unsaturated measurements can establish inconsistency.
-cv::Mat portable_loss(const cv::Mat& previous, const cv::Mat& next, float ratio) {
-    cv::Mat loss(previous.size(), CV_8U);
-    cv::parallel_for_(cv::Range(0, previous.rows), [&](const cv::Range& range) {
-        for (int y = range.start; y < range.end; ++y) {
-            const auto* a = previous.ptr<cv::Vec4w>(y);
-            const auto* b = next.ptr<cv::Vec4w>(y);
-            auto* mask = loss.ptr<uint8_t>(y);
-            for (int x = 0; x < previous.cols; ++x) {
-                bool conflict = false;
-                for (int c = 0; c < 4; ++c) {
-                    const float expected = float(a[x][c])*ratio;
-                    const float observed = float(b[x][c]);
-                    const float tolerance = 36.f + .025f*std::max(expected,observed)
-                                            + 3.f*std::sqrt(std::max(expected,observed));
-                    if (a[x][c] < .9f*White && observed < .9f*White &&
-                        std::abs(expected-observed) > tolerance) conflict = true;
-                }
-                mask[x] = conflict ? 255 : 0;
-            }
-        }
-    });
-    cv::dilate(loss, loss, cv::getStructuringElement(cv::MORPH_RECT, {5,5}));
-    return loss;
-}
-
 float write_packed_linear(const std::vector<uint16_t>& packed, const Request& request) {
     const auto& inverse = superraw::inverse_log_table();
     const uint16_t maximum = *std::max_element(packed.begin(), packed.end());
@@ -478,7 +589,8 @@ float write_packed_linear(const std::vector<uint16_t>& packed, const Request& re
 
 }  // namespace
 
-Result merge_superraw(const std::string& assets, Request request) {
+static Result merge_superraw_impl(const std::string& assets, const Request& request,
+                                  SuperRawToneInput* tone, bool keep_aligned_guide_source = false) {
     const auto start = Clock::now();
     require(request.width >= 128 && request.height >= 128 && !(request.width%2 || request.height%2)
             && uint64_t(request.height)*request.width <= 30000000, "Invalid RAWBRP dimensions");
@@ -496,26 +608,99 @@ Result merge_superraw(const std::string& assets, Request request) {
     require(bool(coefficients.read(reinterpret_cast<char*>(cubic.data()), sizeof(cubic))) &&
             coefficients.peek() == EOF, "Invalid RAWBRP cubic table");
     const cv::Size size(request.width, request.height);
+    StageTimings time;
+    time.setup = seconds(start);
+    auto t = Clock::now();
     auto reference = read_raw(request.groups[0].inputs[0], size);
-    auto reference_guide = normalized_guide(reference, 1.f);
-    auto previous = pack_bayer(reference);
-    reference.release();
-    superraw::AlignedMerge merge(previous.cols, previous.rows, White, previous.ptr<uint16_t>(), 1.f);
-    previous_exposure = 1.f;
-    for (size_t i = 1; i < request.groups.size(); ++i) {
-        const auto& group = request.groups[i];
-        auto next = read_raw(group.inputs[0], size);
-        auto matrix = estimate(reference_guide, normalized_guide(next, group.exposure),
-                               previous.size(), true);
-        auto aligned = warp_packed(pack_bayer(next), matrix, cubic);
-        next.release();
-        const auto loss = portable_loss(previous, aligned, group.exposure/previous_exposure);
-        merge.append(aligned.ptr<uint16_t>(), 1.f/group.exposure, 0, false, false, loss.ptr<uint8_t>());
-        previous = std::move(aligned);
-        previous_exposure = group.exposure;
+    time.raw_read += seconds(t);
+    t = Clock::now();
+    auto statistics = superraw::full_frame_exposure_statistics(
+        reference.ptr<uint16_t>(), reference.total(), White);
+    cv::Mat reference_guide;
+    if (request.groups.size() > 1 && statistics.overexposed >= superraw::minimum_highlight_fraction) {
+        reference_guide = normalized_guide(reference, 1.f);
     }
-    const float white = write_packed_linear(merge.packed_log(), request);
-    return {white, seconds(start), 0, 0};
+    time.registration += seconds(t);
+    t = Clock::now();
+    auto packed_reference = pack_bayer(reference);
+    time.packing += seconds(t);
+    reference.release();
+    const auto cell_size = packed_reference.size();
+    t = Clock::now();
+    superraw::AlignedMerge merge(cell_size.width, cell_size.height, White,
+                                 packed_reference.ptr<uint16_t>(), 1.f);
+    time.merge += seconds(t);
+    cv::Mat tone_source;
+    size_t tone_group = 0;
+    if (tone) tone_source = packed_reference;
+    packed_reference.release();
+    // RAWBRP retains the first group with less than 0.03% overexposure.
+    // Shorter groups cannot contribute after this pre-alignment cutoff.
+    for (size_t i = 1; i < request.groups.size() &&
+         statistics.overexposed >= superraw::minimum_highlight_fraction; ++i) {
+        const auto& group = request.groups[i];
+        t = Clock::now();
+        auto next = read_raw(group.inputs[0], size);
+        time.raw_read += seconds(t);
+        t = Clock::now();
+        statistics = superraw::full_frame_exposure_statistics(next.ptr<uint16_t>(), next.total(), White);
+        const auto points = superraw_corner_points(reference_guide, i, request.reference_gain);
+        const auto match = normalized_guide(next, group.exposure / request.groups[i - 1].exposure);
+        const auto matrix = estimate_superraw(reference_guide, match, points);
+        time.registration += seconds(t);
+        if (!matrix) break;
+        t = Clock::now();
+        auto packed = pack_bayer(next);
+        time.packing += seconds(t);
+        next.release();
+        t = Clock::now();
+        auto aligned = warp_packed(packed, *matrix, cubic);
+        if (i + 1 < request.groups.size() && statistics.overexposed >= superraw::minimum_highlight_fraction) {
+            reference_guide = aligned_guide(aligned);
+        }
+        time.registration += seconds(t);
+        packed.release();
+        // RAWBRP's Bayer workers consume the primary exposure weights from getWmat.
+        t = Clock::now();
+        merge.append(aligned.ptr<uint16_t>(), 1.f/group.exposure, 0, false, false);
+        time.merge += seconds(t);
+        if (tone) {
+            tone_source = aligned;
+            tone_group = i;
+        }
+    }
+    t = Clock::now();
+    float white = 0.f;
+    if (tone) {
+        cv::Mat guide(tone_source.rows / 2, tone_source.cols / 2, CV_16UC4);
+        for (int y = 0; y < guide.rows; ++y) {
+            superraw::tone_guide_half_row(tone_source.ptr<uint16_t>(2 * y),
+                                         tone_source.ptr<uint16_t>(2 * y + 1),
+                                         guide.ptr<uint16_t>(y), guide.cols);
+        }
+        tone->log_bayer = std::move(merge).take_packed_log();
+        tone->shading_guide = std::move(guide);
+        if (keep_aligned_guide_source) tone->aligned_guide_source = std::move(tone_source);
+        tone->source_group = tone_group;
+    } else {
+        white = write_packed_linear(merge.packed_log(), request);
+    }
+    time.output = seconds(t);
+    return {white, seconds(start), time};
+}
+
+Result merge_superraw(const std::string& assets, Request request) {
+    return merge_superraw_impl(assets, request, nullptr);
+}
+
+SuperRawToneInput prepare_superraw_tone(const std::string& assets, const Request& request,
+                                        bool keep_aligned_guide_source) {
+    require((request.width | request.height) % 4 == 0, "Invalid SuperRAW tone guide dimensions");
+    SuperRawToneInput tone;
+    const auto result = merge_superraw_impl(assets, request, &tone, keep_aligned_guide_source);
+    tone.wall_seconds = result.wall_seconds;
+    tone.stages = result.stages;
+    return tone;
 }
 
 }  // namespace aihdr

@@ -45,7 +45,8 @@ def first_look(path, warm=None):
         proxy.sizes = SimpleNamespace(**dict(vars(sizes), height=rh, width=rw, iheight=rh, iwidth=rw, left_margin=0, top_margin=0))
         left, top, width, height = raw.visible_crop
         proxy.visible_crop = (round((left-sizes.left_margin)*rw/w),round((top-sizes.top_margin)*rh/h),round(width*rw/w),round(height*rh/h))
-        arr = sensor.read(proxy, True, lambda: False, quick_edge=1024, demosaicer=preview_bayer, peak_plane=plane)
+        record = {}
+        arr = sensor.read(proxy, True, lambda: False, quick_edge=1024, demosaicer=preview_bayer, peak_plane=plane, record=record)
         if arr is None: return None
     height, width = arr.shape[:2]
     tw, th = (512,384) if width >= height else (384,512)
@@ -54,7 +55,7 @@ def first_look(path, warm=None):
     left, top = (tw-sw)//2,(th-sh)//2
     small = cv2.resize(arr,(sw,sh),interpolation=cv2.INTER_AREA)
     padded = cv2.copyMakeBorder(small,top,th-sh-top,left,tw-sw-left,cv2.BORDER_REPLICATE)
-    return eng.Photo(path,eng.signature(path),padded,(slice(top,top+sh),slice(left,left+sw)),eng.texture.source_iso(path),max(h,w)/max(sw,sh),'BayerNet',preview_master=arr)
+    return eng.Photo(path,eng.signature(path),padded,(slice(top,top+sh),slice(left,left+sw)),eng.texture.source_iso(path),max(h,w)/max(sw,sh),'BayerNet',preview_master=arr,clipping=record.get('clipping'))
 
 def read_cached(path, key):
     from pathlib import Path
@@ -62,7 +63,8 @@ def read_cached(path, key):
     try:
         with np.load(key, allow_pickle=False) as data:
             top, bottom, left, right = map(int,data['crop'])
-            return eng.Photo(path,eng.signature(path),data['proxy'],(slice(top,bottom),slice(left,right)),int(data['iso']),float(data['scale']),'BayerNet',preview_master=data['master'])
+            mask = data["clipping"]
+            return eng.Photo(path,eng.signature(path),data['proxy'],(slice(top,bottom),slice(left,right)),int(data['iso']),float(data['scale']),'BayerNet',preview_master=data['master'],clipping=mask if mask.size else None)
     except (OSError, ValueError, KeyError, EOFError): return None
 
 
@@ -75,7 +77,9 @@ def save_cached(photo, key):
         ys,xs=photo.crop
         with tempfile.NamedTemporaryFile(dir=target.parent,suffix='.part',delete=False) as out:
             temp=out.name
-            np.savez(out,proxy=photo.proxy,master=photo.preview_master,crop=[ys.start,ys.stop,xs.start,xs.stop],iso=photo.iso,scale=photo.full_scale)
+            mask = (np.empty(0,'u1') if photo.clipping is None else
+                    cv2.resize(photo.clipping, photo.preview_master.shape[1::-1], interpolation=cv2.INTER_AREA))
+            np.savez(out,clipping=mask,proxy=photo.proxy,master=photo.preview_master,crop=[ys.start,ys.stop,xs.start,xs.stop],iso=photo.iso,scale=photo.full_scale)
         os.replace(temp,target)
         ordered=sorted(target.parent.glob('*.npz'),key=lambda p:p.stat().st_mtime,reverse=True)
         for old in ordered[2:]:old.unlink(missing_ok=True)

@@ -10,8 +10,8 @@ final class LaunchPolicy {
     }
 
     private static int[] version(String value) {
-        if (value == null || !value.matches("[0-9]{1,6}\\.[0-9]{1,6}\\.[0-9]{1,6}(-beta)?")) return null;
-        String[] parts = value.replace("-beta","").split("\\.");
+        if (value == null || !value.matches("[0-9]{1,6}\\.[0-9]{1,6}(?:\\.[0-9]{1,6})?(-beta)?")) return null;
+        String[] parts = value.replace("-beta","").concat(".0").split("\\.");
         return new int[]{Integer.parseInt(parts[0]),Integer.parseInt(parts[1]),Integer.parseInt(parts[2])};
     }
 

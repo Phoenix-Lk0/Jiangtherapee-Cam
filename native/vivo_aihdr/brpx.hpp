@@ -84,6 +84,22 @@ public:
         return value.empty() ? std::string{} : std::string(value.data());
     }
 
+    uint64_t rawAllocationBudget() const {
+        // Raw planes are chunked. Do not lower the cap for QNN/Adreno.
+        auto n = deviceName();
+        bool arm = n.find("Mali") != std::string::npos || n.find("Immortalis") != std::string::npos;
+#ifdef N7_QA_SMALL_CHUNKS
+        arm = true;
+#endif
+        return arm ? std::min<uint64_t>(maxAllocation(), 256ull << 20) : maxAllocation();
+    }
+
+    uint64_t maxAllocation() const {
+        uint64_t bytes = 0;
+        checked(device_info(device, 0x1010, sizeof(bytes), &bytes, nullptr), "device max allocation");
+        return bytes;
+    }
+
     void build(const std::string& path, std::initializer_list<const char*> names,
                const std::string& options = "-cl-std=CL1.2") {
         std::ifstream file(path);
@@ -138,6 +154,14 @@ public:
         return status ? buffer(bytes) : Buffer(memory, release_buffer);
     }
 
+    void* writeMap(const Buffer& memory, size_t bytes) {
+        int status = 0;
+        void* data = map_buffer(queue, memory.get(), 1, 4, 0, bytes, 0, nullptr, nullptr, &status);
+        return status ? nullptr : data;
+    }
+    void finishMap(const Buffer& memory, void* ptr) {
+        if (ptr) checked(unmap_buffer(queue, memory.get(), ptr, 0, nullptr, nullptr), "unmap host input");
+    }
     auto mapRead(const Buffer& memory, size_t bytes) {
         const auto handle = memory.get();
         auto unmap = [this, handle](const void* data) {
