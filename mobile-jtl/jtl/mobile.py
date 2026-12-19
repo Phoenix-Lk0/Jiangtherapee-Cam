@@ -7,6 +7,15 @@ import darkroom, sensor, inspection
 
 # Only the demosaic call changes. White balance, CFA, crop, recovery, transform and grading follow JTL.
 def demosaic(signal,pattern,gain,cancelled,core=384,progress=None,speed=None):
+    if os.environ.get('JTL_APK') and not os.environ.get('JTL_SAFE') and signal.size>=1000000:
+        try:
+            from htp_bridge import demosaic as htp_demosaic
+            return htp_demosaic(signal,pattern,gain,cancelled,progress)
+        except InterruptedError:
+            raise
+        except (ImportError,RuntimeError,OSError,MemoryError,ValueError,StopIteration) as exc:
+            send("fallback")
+            print("JTL GRBG fallback",str(exc)[:300],file=sys.stderr,flush=True)
     lib=ct.CDLL(os.path.join(os.environ['JTL_LIB'],'libjtlbayer.so'))
     ptr=np.ctypeslib.ndpointer(dtype='float32',flags='C_CONTIGUOUS')
     lib.jtl_demosaic.argtypes=[ct.c_char_p,ptr,ct.c_int,ct.c_int,ct.c_int,ct.c_int,ptr];lib.jtl_demosaic.restype=ct.c_char_p
@@ -15,7 +24,8 @@ def demosaic(signal,pattern,gain,cancelled,core=384,progress=None,speed=None):
     if msg:raise RuntimeError(msg.decode())
     np.maximum(rgb,0,out=rgb);np.power(rgb,2.2,out=rgb);rgb*=gain
     return rgb
-sensor.demosaic=demosaic
+if os.environ.get('JTL_SAFE') != '1':
+    sensor.demosaic=demosaic
 
 from threading import Lock
 from fast_preview import first_look, read_cached, save_cached
@@ -42,7 +52,7 @@ if __name__ == '__main__':
         from gallery_fast import _worker_fast
         _worker_fast(sys.argv[1])
     except Exception as exc:
-        send('error', id=0, text=str(exc))
+        send('error', id=0, fatal=True, text=str(exc) or type(exc).__name__)
         os._exit(1)
     # Sessions and Bayer buffers have been released. Leave the remaining native state
     # to process teardown to avoid running competing ONNX Runtime destructors.

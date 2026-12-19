@@ -22,7 +22,7 @@ import ort_mobile
 # Bind libjtlfast.so (XNNPACK ORT + NEON helpers) when available before loading engine/mobile.
 _FAST_LIB = None
 _fast_path = Path(os.environ.get("JTL_LIB", "")) / "libjtlfast.so"
-if _fast_path.is_file() and os.environ.get("JTL_DISABLE_FAST") != "1":
+if os.environ.get("JTL_SAFE") != "1" and _fast_path.is_file() and os.environ.get("JTL_DISABLE_FAST") != "1":
     try:
         _fast = ct.CDLL(str(_fast_path))
         _ptr = ct.c_void_p
@@ -65,12 +65,23 @@ if _fast_path.is_file() and os.environ.get("JTL_DISABLE_FAST") != "1":
 import darkroom
 import evidence_grid
 import pipeline
-from capture import native as _range
 import engine
 import inspection
 import mobile
 import sensor
 import texture
+
+_legacy = os.environ.get("JTL_SAFE") == "1"
+if _legacy:
+    if _FAST_LIB is not None:
+        raise RuntimeError("旧版 JTL 启动时仍启用了加速库")
+    cv2.setNumThreads(1)
+    if hasattr(cv2, "ocl"):
+        cv2.ocl.setUseOpenCL(False)
+    from legacy_adapter import Engine as Renderer
+    import legacy_texture as texture
+else:
+    Renderer = engine.Engine
 
 def _cache_camera_fast(image, cancelled):
     # Keep up to 220 MB (covers 12-18 MP float32 RGB) in memory instead of writing/memmapping flash.
@@ -97,7 +108,7 @@ engine.cache_camera = _cache_camera_fast
 
 def _model_grade_key(grade):
     return (
-        grade.ev,
+        grade.ev, grade.strength,
         grade.brightness,
         grade.contrast,
         grade.saturation,
@@ -109,212 +120,6 @@ def _model_grade_key(grade):
         grade.tint,
         grade.vignette,
     )
-
-
-def _scene(photo, rgb, grade, speed=None):
-    if photo.developed or photo.method not in ("Linear RGB", "BayerNet"):
-        return None
-    if grade.temperature or grade.tint:
-        rgb = darkroom.white_balance(rgb, grade.temperature, grade.tint)
-    return pipeline.prepare_scene(rgb, pipeline.Basic.from_grade(grade), True, speed)
-
-
-def _finish(frame, model, grade, missing):
-    base, transfer = frame.display_range()
-    look = pipeline.automatic(base, model, 100, missing, transfer=transfer)
-    return base, pipeline.manual(look, grade)
-
-
-def _analyze_preview_fast(self, photo, grade, options=None, inspect=False):
-    if options is not None and options.terminate:
-        raise InterruptedError("已取消")
-    raw = engine.prepare_proxy(photo, grade, scene=True)
-    frame = _scene(photo, raw, grade)
-    rgb = frame.model_input() if frame else engine.prepare(raw, grade)
-    key = "landscape" if rgb.shape[1] == 512 else "portrait"
-    if options is not None and options.terminate:
-        raise InterruptedError("已取消")
-    out_names = ["graded_rgb", "fine", "prior", "grid1", "grid2"]
-    if inspect:
-        out_names = out_names + list(engine.SIGNALS)
-    rendered, fine, prior, grid1, grid2, *fields = self.session(key).run(
-        out_names, {"linear_rgb": engine.nchw(engine.style_input(photo, rgb))}, options
-    )
-    base = rgb[photo.crop]
-    look = engine.hwc(rendered)[photo.crop]
-    if frame:
-        missing = evidence_grid.preview_evidence(photo.clipping, base.shape[1::-1])
-        base, look = _finish(frame.crop(photo.crop), look, grade, missing)
-    source = engine.display(base)
-    codes = np.rint(np.clip(engine.encode(look), 0, 1) * 65535).astype("uint16")
-    small = np.rint(codes / np.float32(257)).astype("uint8")
-    extra = dict(zip(engine.SIGNALS, fields)) if inspect else {}
-    extra["proxy_codes"] = codes
-    extra["_has_signals"] = inspect
-    return grade, small, (engine.hwc(fine), engine.hwc(prior), grid1, grid2), source, extra
-
-
-engine.Engine.analyze_preview = _analyze_preview_fast
-
-
-def _sample_map_nchw_fast(field, px, py):
-    if _FAST_LIB is None:
-        return engine.nchw(engine.sample_map(field, px, py))
-    f_arr = np.ascontiguousarray(field, dtype=np.float32)
-    px_arr = np.ascontiguousarray(px, dtype=np.float32)
-    py_arr = np.ascontiguousarray(py, dtype=np.float32)
-    fh, fw, ch = f_arr.shape
-    h, w = len(py_arr), len(px_arr)
-    out = np.empty((1, ch, h, w), dtype=np.float32)
-    _FAST_LIB.jtl_sample_map_nchw(
-        f_arr.ctypes.data_as(ct.POINTER(ct.c_float)),
-        fh, fw, ch,
-        px_arr.ctypes.data_as(ct.POINTER(ct.c_float)), w,
-        py_arr.ctypes.data_as(ct.POINTER(ct.c_float)), h,
-        out.ctypes.data_as(ct.POINTER(ct.c_float)),
-    )
-    return out
-
-
-def _tiles_fast(self, photo, grade, controls, image, already, dest, progress, cancelled, tile=384, options=None, speed=None):
-    fine, prior, grid1, grid2 = controls
-    height, width = image.shape[:2]
-    cells = photo.clipping
-    if cells is not None and cells.shape != (height, width):
-        cells = evidence_grid.preview_evidence(cells, (width, height))
-    ph, pw = photo.proxy.shape[:2]
-    ys, xs = photo.crop
-    sx = (xs.stop - xs.start) / width
-    sy = (ys.stop - ys.start) / height
-    xmin = -round(xs.start / sx)
-    ymin = -round(ys.start / sy)
-    xmax = width + round((pw - xs.stop) / sx)
-    ymax = height + round((ph - ys.stop) / sy)
-    total = ((width + tile - 1) // tile) * ((height + tile - 1) // tile)
-    count = 0
-    halo = (16 if self.profile == "vivid" else 28) if speed else 32
-    atlas = self.folder / "atlas.onnx"
-    use_atlas = bool(speed and speed.available(atlas))
-    maps = dict(fine_grid=engine.nchw(fine), prior_grid=engine.nchw(prior)) if use_atlas else None
-    dest_is_u8 = dest.dtype == np.uint8
-
-    frame_raw = not photo.developed and photo.method in ("Linear RGB", "BayerNet")
-
-    def prepare(top, left):
-        if cancelled():
-            raise InterruptedError("已取消")
-        bottom, right = min(height, top + tile), min(width, left + tile)
-        first = max(xmin, left - halo)
-        last = min(xmax, right + halo)
-        upper = max(ymin, top - halo)
-        lower = min(ymax, bottom + halo)
-        xx = np.arange(first, last, dtype=np.int32)
-        yy = np.arange(upper, lower, dtype=np.int32)
-        if 0 <= first and last <= width and 0 <= upper and lower <= height:
-            sample = image[upper:lower, first:last]
-        else:
-            sample = image[yy.clip(0, height - 1)[:, None], xx.clip(0, width - 1)[None, :]]
-        source = engine.linear(sample, already)
-        if grade.vignette:
-            vx = engine.normalized_axis(xx.clip(0, width - 1), 0, width)
-            vy = engine.normalized_axis(yy.clip(0, height - 1), 0, height)
-            source = darkroom.apply_vignette(source, grade.vignette, vx, vy)
-        frame = _scene(photo, source, grade, speed)
-        fused = bool(frame and _range and frame.bend and frame.rgb.dtype == np.float32
-                     and frame.rgb.flags.c_contiguous)
-        if fused:
-            tensor = np.empty((1, 3, len(yy), len(xx)), dtype=np.float32)
-            _range.jtl_model(frame.rgb.ctypes.data, tensor.ctypes.data, len(yy)*len(xx), frame.bend)
-        else:
-            source = frame.model_input() if frame else engine.prepare(source, grade, speed)
-            tensor = engine.nchw(engine.style_input(photo, source))
-        px = (xs.start + (xx.astype("f") + 0.5) * sx) / pw
-        py = (ys.start + (yy.astype("f") + 0.5) * sy) / ph
-        pos = np.empty((1, len(yy), len(xx), 2), dtype="f")
-        pos[0, :, :, 0] = 2 * (px - 0.5 * sx / pw) - 1
-        pos[0, :, :, 1] = (2 * (py - 0.5 * sy / ph) - 1)[:, None]
-        inputs = dict(source=tensor, grid1=grid1, grid2=grid2, position=pos)
-        if not use_atlas:
-            inputs.update(fine=_sample_map_nchw_fast(fine,px,py), prior=_sample_map_nchw_fast(prior,px,py))
-        return bottom, right, first, upper, frame, fused, tensor, px, py, inputs
-
-    # One bounded lookahead. Only the caller touches ORT, output and progress.
-    # Join the worker before releasing any image or map, including on cancel.
-    tiles = iter((y,x) for y in range(0,height,tile) for x in range(0,width,tile))
-    pool = ThreadPoolExecutor(max_workers=1) if speed and total >= 4 and not use_atlas and frame_raw else None
-    pending = None
-    try:
-        location = next(tiles, None)
-        while location is not None:
-            top,left = location
-            if cancelled():
-                raise InterruptedError("Cancelled")
-            prepared = pending.result() if pending is not None else prepare(top,left)
-            bottom, right, first, upper, frame, fused, tensor, px, py, inputs = prepared
-            location = next(tiles, None)
-            if location and pool:
-                pending = pool.submit(prepare, *location)
-            result = None
-            if use_atlas:
-                result = speed.run(atlas, dict(inputs, **maps, uv_x=px, uv_y=py))
-            if result is None:
-                if use_atlas:
-                    inputs.update(fine=_sample_map_nchw_fast(fine,px,py), prior=_sample_map_nchw_fast(prior,px,py))
-                result = self.session("tile").run(None, inputs, options)[0]
-
-            if frame:
-                region = (slice(top-upper, bottom-upper), slice(left-first, right-first))
-                missing = None if cells is None else cells[top:bottom, left:right]
-                if fused and result.shape == tensor.shape and result.dtype == np.float32 and result.flags.c_contiguous and result.flags.writeable:
-                    stride = tensor.shape[3]
-                    offset = (top-upper)*stride+left-first
-                    if missing is not None and (missing.dtype != np.uint8 or missing.strides[1] != 1):
-                        missing = np.ascontiguousarray(missing, dtype="u1")
-                    _range.jtl_look(frame.rgb.ctypes.data, result.ctypes.data,
-                                    missing.ctypes.data if missing is not None else None,
-                                    stride, offset, right-left, bottom-top, stride*tensor.shape[2],
-                                    missing.strides[0] if missing is not None else 0, frame.bend)
-                    original = result[0].transpose(1,2,0)[region]
-                    look = pipeline.manual(original, grade)
-                else:
-                    original = engine.hwc(result)[region]
-                    _, look = _finish(frame.crop(region), original, grade, missing)
-                if look is not original:
-                    result = engine.nchw(look)
-                    upper, first = top, left
-            bh = bottom - top
-            bw = right - left
-            if _FAST_LIB is not None:
-                res_c = np.ascontiguousarray(result, dtype=np.float32)
-                src_h, src_w = res_c.shape[2], res_c.shape[3]
-                if dest_is_u8:
-                    out_tile = np.empty((bh, bw, 3), dtype=np.uint8)
-                    _FAST_LIB.jtl_nchw_to_srgb_u8(
-                        res_c.ctypes.data_as(ct.POINTER(ct.c_float)),
-                        src_h, src_w, top - upper, bottom - upper, left - first, right - first,
-                        out_tile.ctypes.data_as(ct.POINTER(ct.c_uint8)),
-                    )
-                else:
-                    out_tile = np.empty((bh, bw, 3), dtype=np.uint16)
-                    _FAST_LIB.jtl_nchw_to_srgb_u16(
-                        res_c.ctypes.data_as(ct.POINTER(ct.c_float)),
-                        src_h, src_w, top - upper, bottom - upper, left - first, right - first,
-                        out_tile.ctypes.data_as(ct.POINTER(ct.c_uint16)),
-                    )
-                dest[top:bottom, left:right] = out_tile
-            else:
-                central = result[0, :, top - upper:bottom - upper, left - first:right - first].transpose(1, 2, 0)
-                if dest_is_u8:
-                    dest[top:bottom, left:right] = np.rint(np.clip(engine.encode(central), 0, 1) * 255).astype("uint8")
-                else:
-                    dest[top:bottom, left:right] = np.rint(np.clip(engine.encode(central), 0, 1) * 65535).astype("uint16")
-            count += 1
-            progress(count, total)
-    finally:
-        if pool: pool.shutdown(wait=True)
-
-
-engine.Engine.tiles = _tiles_fast
 
 
 def _u16_strip_to_u8(strip, dst_u8):
@@ -353,7 +158,7 @@ def jpeg_metadata(photo):
         from PIL.TiffImagePlugin import IFDRational
         out = Image.Exif()
         out[274] = 1
-        out[305] = 'JCam 10.1 JTL'
+        out[305] = 'JCam 11.3 JTL 1.3.2'
         original = photo.path
         expanded = getattr(engine.raw_core.Reader, 'expanded', None)
         if expanded and expanded[0] == original:
@@ -392,6 +197,18 @@ def jpeg_metadata(photo):
 
 
 def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelled, fmt="tiff"):
+    if not _legacy and os.environ.get('JTL_APK'):
+        eng_inst.on_fallback=lambda:mobile.send("fallback")
+    args=(eng_inst,photo,grade,controls,directory,progress,cancelled,fmt)
+    try:
+        return _export_once(*args)
+    except engine.ExportRetry:
+        if cancelled(): raise InterruptedError("已取消")
+        # The failed attempt has closed its files. Rebuild chroma and all
+        # tiles before publishing, with compute disabled for this session.
+        return _export_once(*args)
+
+def _export_once(eng_inst, photo, grade, controls, directory, progress, cancelled, fmt):
     if engine.signature(photo.path) != photo.stamp:
         raise ValueError("原文件已改变，请重新打开后再导出。")
     if cancelled():
@@ -400,22 +217,39 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
     front = 45 if raw else 0
     finish = 92 if grade.grain else 95
     speed = engine.FullSpeed()
-    if photo.camera is None:
-        record = {}
-        image, already = engine.pixels(
-            photo.path, False, cancelled,
-            lambda done, total: progress(round(front * done / total), 100),
-            speed=speed, info=record,
-        )
-        photo.clipping = record.get("clipping")
-    else:
-        image = sensor.to_working(*photo.camera, None, cancelled)
-        already = True
-        front = 0
+    pool=None
+    if (not _legacy and os.environ.get("JTL_APK") and speed.opencl and grade.strength
+            and eng_inst.compute is None and eng_inst.compute_error is None):
+        pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='jtl-open')
+        ready=pool.submit(eng_inst.accelerator,speed)
+    try:
+        if photo.camera is None:
+            record = {}
+            image, already = engine.pixels(
+                photo.path, False, cancelled,
+                lambda done, total: progress(round(front * done / total), 100),
+                speed=speed, info=record,
+            )
+            photo.clipping = record.get("clipping")
+        else:
+            camera, matrix = photo.camera
+            if camera.nbytes > 220 * 1024**2:
+                with tempfile.TemporaryFile(dir=directory) as f:
+                    image = np.memmap(f, dtype='f', mode='w+', shape=camera.shape)
+                for y in range(0,len(camera),128):
+                    image[y:y+128] = sensor.to_working(camera[y:y+128],matrix,None,cancelled)
+            else:
+                image = sensor.to_working(camera,matrix,None,cancelled)
+            already = True
+            front = 0
+    finally:
+        if pool:
+            pool.shutdown(wait=True)
+            ready.result()
     height, width = image.shape[:2]
     speed.sessions.clear()
     profile = (engine.ASSETS / "srgb.icc").read_bytes()
-    tile_size = 512 if max(height, width) >= 512 else 384
+    tile_size = 384 if _legacy else (512 if max(height, width) >= 512 else 384)
 
     def alloc_u16_backing(scratch_dir):
         byte_need = height * width * 6
@@ -431,16 +265,42 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
         if backing_file is not None:
             Path(backing_file).unlink(missing_ok=True)
 
+    def output_strips():
+        gpu=getattr(speed,'compute',None)
+        if not _legacy and getattr(gpu,'htp',None) and grade.grain:
+            try:
+                yield from texture.m9_grain.strips(dest,grade.grain_iso or photo.iso,grade.grain/100.,73129,gpu)
+            except InterruptedError:
+                raise
+            except (RuntimeError,OSError,MemoryError,ValueError) as exc:
+                eng_inst.disable_compute(speed,exc)
+                raise engine.ExportRetry from exc
+        else:
+            yield from texture.grain_strips(dest,grade,photo.iso)
+
     if fmt == "jpeg":
         target = Path(directory) / "render.jpg"
-        if not grade.grain:
-            u8 = np.empty((height, width, 3), dtype=np.uint8)
-            eng_inst.tiles(
-                photo, grade, controls, image, already, u8,
-                lambda done, total: progress(front + round((finish - front) * done / total), 100),
-                cancelled, tile=tile_size, speed=speed,
-            )
-            del image
+        with tempfile.TemporaryDirectory(prefix=".jtl-", dir=directory) as scratch:
+            dest, backing = alloc_u16_backing(scratch)
+            try:
+                eng_inst.tiles(
+                    photo, grade, controls, image, already, dest,
+                    lambda done, total: progress(front + round((finish - front) * done / total), 100),
+                    cancelled, tile=tile_size, speed=speed,
+                )
+                del image
+                u8 = np.empty((height, width, 3), dtype=np.uint8)
+                top = 0
+                for strip in output_strips():
+                    if cancelled():
+                        raise InterruptedError("已取消")
+                    bottom = top + len(strip)
+                    _u16_strip_to_u8(strip, u8[top:bottom])
+                    top = bottom
+                    progress(finish + round((95 - finish) * top / height), 100)
+            finally:
+                close_backing(dest, backing)
+                del dest
             if cancelled():
                 raise InterruptedError("已取消")
             progress(96, 100)
@@ -448,35 +308,6 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
                 target, "JPEG", quality=100, subsampling=0, icc_profile=profile, exif=jpeg_metadata(photo)
             )
             del u8
-        else:
-            with tempfile.TemporaryDirectory(prefix=".jtl-", dir=directory) as scratch:
-                dest, backing = alloc_u16_backing(scratch)
-                try:
-                    eng_inst.tiles(
-                        photo, grade, controls, image, already, dest,
-                        lambda done, total: progress(front + round((finish - front) * done / total), 100),
-                        cancelled, tile=tile_size, speed=speed,
-                    )
-                    del image
-                    u8 = np.empty((height, width, 3), dtype=np.uint8)
-                    top = 0
-                    for strip in texture.grain_strips(dest, grade, photo.iso):
-                        if cancelled():
-                            raise InterruptedError("已取消")
-                        bottom = top + len(strip)
-                        _u16_strip_to_u8(strip, u8[top:bottom])
-                        top = bottom
-                        progress(finish + round((95 - finish) * top / height), 100)
-                finally:
-                    close_backing(dest, backing)
-                    del dest
-                if cancelled():
-                    raise InterruptedError("已取消")
-                progress(96, 100)
-                Image.frombuffer("RGB", (width, height), u8, "raw", "RGB", 0, 1).save(
-                    target, "JPEG", quality=100, subsampling=0, icc_profile=profile, exif=jpeg_metadata(photo)
-                )
-                del u8
         if engine.signature(photo.path) != photo.stamp:
             target.unlink(missing_ok=True)
             raise ValueError("原文件已改变，未保存成片。")
@@ -499,7 +330,7 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
                 with pending.open("wb") as stream:
                     if grade.grain:
                         top = 0
-                        for strip in texture.grain_strips(dest, grade, photo.iso):
+                        for strip in output_strips():
                             if cancelled():
                                 raise InterruptedError("已取消")
                             buf = np.empty(len(strip) * row_bytes, dtype=np.uint8)
@@ -531,7 +362,7 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
     with tempfile.TemporaryDirectory(prefix=".jtl-", dir=directory) as scratch:
         temp = Path(scratch) / "render.tif"
         dest = tifffile.memmap(
-            temp, shape=(height, width, 3), dtype="uint16", photometric="rgb", software="JCam 10.1 JTL",
+            temp, shape=(height, width, 3), dtype="uint16", photometric="rgb", software="JCam 11.3 JTL 1.3.2",
             metadata=None, extratags=[(34675, 7, len(profile), profile, False)],
         )
         try:
@@ -543,7 +374,7 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
             del image
             if grade.grain:
                 top = 0
-                for strip in texture.grain_strips(dest, grade, photo.iso):
+                for strip in output_strips():
                     if cancelled():
                         raise InterruptedError("已取消")
                     dest[top:top + len(strip)] = strip
@@ -565,6 +396,13 @@ def _export_fast(eng_inst, photo, grade, controls, directory, progress, cancelle
 
 def _worker_fast(in_path):
     in_path = Path(in_path).resolve()
+    safe = os.environ.get("JTL_SAFE") == "1"
+    def stage(phase, text, serial=0):
+        if os.environ.get("JTL_LIB"):
+            mobile.send("stage", id=serial, phase=phase, text=("旧版 JTL · " if _legacy else "") + text)
+    if not safe and os.environ.get("JTL_LIB") and _FAST_LIB is None:
+        mobile.send("fallback")
+    stage("读取原片", "正在读取原片…")
     is_linear = in_path.suffix.lower() == ".dng" and engine.linear_dng.is_linear(in_path)
     if in_path.suffix.lower() == ".dng" and not is_linear:
         in_path = engine.raw_core.expand_dng(in_path, in_path.with_name("sensor.dng"))
@@ -574,14 +412,24 @@ def _worker_fast(in_path):
     initial = os.environ.get("JTL_INITIAL_PROFILE", "vivid")
     if initial not in engine.PROFILES:
         initial = "vivid"
-    models = {initial: engine.Engine(initial)}
+    models = {initial: Renderer(initial)}
     pool = ThreadPoolExecutor(max_workers=1)
+    import meter
+    exposure = meter.Meter()
     warmup = []
 
     def warm(orientation):
-        warmup.append(pool.submit(models[initial].session, orientation))
+        warmup.append(pool.submit(models[initial].session, orientation, controls_only=True))
 
-    quick = mobile.first_look(in_path, warm) if raw and cached is None and not is_linear else None
+    quick = None
+    if raw and cached is None and not is_linear and not safe:
+        try:
+            quick = mobile.first_look(in_path, warm)
+        except (ValueError, OSError, RuntimeError, IndexError, AttributeError, TypeError, cv2.error) as exc:
+            print("JTL first look:", repr(exc), file=sys.stderr, flush=True)
+            # The optional CFA preview cannot reject an otherwise decodable original.
+    if raw and cached is None and quick is None:
+        stage("RAW 解码", "正在解码 RAW…")
     photo = cached or quick or engine.load(in_path)
     mobile.send(
         "source",
@@ -609,14 +457,17 @@ def _worker_fast(in_path):
         try:
             cmd = json.loads(line)
             serial = int(cmd["id"])
-            mode = cmd["profile"]
+            mode = engine.DEFAULT_PROFILE
             assert mode in engine.PROFILES
             action = cmd.get("op", "preview")
             if cancel():
                 raise InterruptedError("已取消")
-            if quick is not None and exact is None and action in ("exact", "export"):
+            require_exact = action in ("exact", "export") or meter.pending(cmd.get("grade", {}))
+            if quick is not None and exact is None and require_exact:
                 exact = pool.submit(refine)
-            if quick is not None and exact is not None and (exact.done() or action in ("export", "exact")):
+            if quick is not None and exact is not None and (exact.done() or require_exact):
+                if not exact.done():
+                    stage("RAW 解码", "正在解码全尺寸 RAW…", serial)
                 photo = exact.result()
                 quick = None
                 scans.clear()
@@ -627,9 +478,12 @@ def _worker_fast(in_path):
             if warmup:
                 warmup.pop().result()
             if mode not in models:
-                models[mode] = engine.Engine(mode)
+                models[mode] = Renderer(mode)
             model = models[mode]
             values = cmd.get("grade", {}).copy()
+            if meter.pending(values):
+                stage("自动曝光", "正在匹配原图亮度…", serial)
+            exposure.resolve(model, photo, values, serial, mobile.send, cancel)
             if "curves" in values:
                 values["curves"] = tuple(tuple(map(int, q)) for q in values["curves"])
             grade = darkroom.Grade(**values)
@@ -673,12 +527,17 @@ def _worker_fast(in_path):
                 continue
 
             if action == "export":
+                stage("导出", "正在准备全尺寸显影…", serial)
                 fmt = cmd.get("format", "pair")
                 res = _export_fast(
                     model, photo, grade, scan[2], Path.cwd(),
                     lambda n, total: mobile.send("progress", id=serial, value=n * 100 // max(1, total)),
                     cancel, fmt=fmt,
                 )
+                if os.environ.get("JTL_LIB"):
+                    gpu=getattr(model,'compute',None)
+                    mobile.send("backend",id=serial,device=getattr(gpu,'name','CPU'),tiles=getattr(gpu,'tiles',0),
+                                htp=bool(getattr(gpu,'htp',None)),error=(getattr(model,'compute_error',None) or '')[:120])
                 if res[0] == "dng":
                     mobile.send("exported", id=serial, profile=mode, pixels=res[1].name, width=res[2], height=res[3])
                 elif res[0] == "jpeg":
@@ -758,7 +617,7 @@ def _worker_fast(in_path):
                 id=serial,
                 file=renders[mode][5],
                 source=renders[mode][6],
-                tables=mobile.curve_tables(grade),
+                legacy=_legacy, ev=grade.ev, tables=mobile.curve_tables(grade),
                 quick=quick is not None,
             )
             if quick is not None and exact is None:
@@ -771,6 +630,7 @@ def _worker_fast(in_path):
     pool.shutdown(wait=True)
     model = None
     models.clear()
-    ct.CDLL(os.path.join(os.environ["JTL_LIB"], "libjtlbayer.so")).jtl_release_bayer()
+    if raw and not is_linear and not safe:
+        ct.CDLL(os.path.join(os.environ["JTL_LIB"], "libjtlbayer.so")).jtl_release_bayer()
 
 

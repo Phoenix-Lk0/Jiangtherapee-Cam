@@ -13,14 +13,89 @@ def source_iso(path):
     except (OSError,ValueError,KeyError,IndexError,TypeError,OverflowError,SyntaxError):pass
     return 400
 
+def _pass(uv,axis,scale):
+    # One joint range weight for Cb and Cr prevents colour fringes.
+    pad=[(0,0)]*3
+    pad[axis]=(4,4)
+    padded=np.pad(uv,pad,mode='edge')
+    diff=np.zeros_like(uv)
+    total=np.ones(uv.shape[:2],'f')
+    for off in (-4,-3,-2,-1,1,2,3,4):
+        spatial=(1.,.95,.82,.64,.45)[abs(off)]
+        region=[slice(None)]*3
+        region[axis]=slice(4+off,4+off+uv.shape[axis])
+        delta=padded[tuple(region)]-uv
+        cb,cr=cv2.split(delta)
+        d2=cb*cb+cr*cr
+        weight=spatial*cv2.exp(-d2*scale).reshape(total.shape)
+        diff+=delta*weight[...,None]
+        total+=weight
+    return uv+diff/total[...,None]
+
+
+"""The CPU path also runs during automatic metering, before GPU setup."""
+from functools import lru_cache
+import ctypes as ct
+import os
+
+@lru_cache(None)
+def _chroma_kernel():
+    if not os.environ.get('JTL_LIB') or os.environ.get('JTL_SAFE')=='1':
+        return None
+    import edge_sampling
+    fn=getattr(edge_sampling.native(),'jtl_chroma',None)
+    if fn is not None:
+        ptr=np.ctypeslib.ndpointer(dtype=np.float32,ndim=3,flags=('C_CONTIGUOUS','ALIGNED'))
+        fn.argtypes=[ptr,ct.c_size_t,ptr,ct.c_size_t,ct.c_int,ct.c_int,ct.c_float]
+        fn.restype=ct.c_int
+    return fn
+
+def _chroma_cpu(linear,amount):
+    if linear.dtype!=np.float32 or linear.ndim!=3 or linear.shape[-1]!=3:
+        return None
+    fn=_chroma_kernel()
+    if fn is None:return None
+    h,w,_=linear.shape
+    if not (0<w<=65536 and 0<h<=65536):return None
+    src=np.require(linear,requirements=['C','A'])
+    dst=np.empty_like(src)
+    scale=1/(2*(amount*33/65535)**2)
+    if fn(src,src.size,dst,dst.size,w,h,scale):
+        return dst
+    return None
+
+
 def chroma(linear,amount,speed=None):
     if not amount:return linear
-    encoded=np.where(linear<=.0031308,linear*12.92,1.055*np.maximum(linear,0)**(1/2.4)-.055);luma=encoded@np.array([.2126,.7152,.0722],'f')
-    cb=(encoded[:,:,2]-luma)/1.8556;cr=(encoded[:,:,0]-luma)/1.5748;uv=np.stack((cb,cr),axis=2);codes=np.rint(np.clip(uv+.5,0,1)*65535).astype('uint16')
-    strength=[float(20*amount)];smooth=speed.denoise(codes,strength) if speed else cv2.fastNlMeansDenoising(codes,strength,None,3,9,cv2.NORM_L1);change=(smooth.astype('f')-codes)/65535
-    red=1.5748*change[:,:,1];blue=1.8556*change[:,:,0];delta=np.stack((red,-(.2126*red+.0722*blue)/.7152,blue),axis=2)
-    factor=np.min(np.where(delta<0,encoded/np.maximum(-delta,1e-8),np.where(delta>0,np.maximum(1-encoded,0)/np.maximum(delta,1e-8),1)),axis=2).clip(0,1)
-    rgb=encoded+delta*factor[:,:,None];return np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055).clip(0)**2.4)
+    if speed is not None and getattr(speed,'compute',None) is not None:
+        try:
+            return speed.compute.chroma(linear,amount)
+        except (RuntimeError,MemoryError,OSError) as exc:
+            speed.failure=str(exc)
+            speed.compute=None
+            raise ChromaRetry from exc
+    result=_chroma_cpu(linear,amount)
+    if result is not None:return result
+    return _chroma_portable(linear,amount)
+
+def _chroma_portable(linear,amount):
+    encoded=np.where(linear<=.0031308,linear*12.92,1.055*np.maximum(linear,0)**(1/2.4)-.055)
+    luma=encoded@np.array([.2126,.7152,.0722],'f')
+    uv=np.stack(((encoded[...,2]-luma)/1.8556,(encoded[...,0]-luma)/1.5748),axis=2)
+    scale=np.float32(1/(2*(amount*33/65535)**2))
+    change=_pass(_pass(uv,1,scale),0,scale)-uv
+    red=1.5748*change[:,:,1];blue=1.8556*change[:,:,0]
+    delta=np.stack((red,-(.2126*red+.0722*blue)/.7152,blue),axis=2)
+    limits=np.where(delta<0,encoded/np.maximum(-delta,1e-8),np.where(delta>0,np.maximum(1-encoded,0)/np.maximum(delta,1e-8),1))
+    factor=limits.min(axis=2).clip(0,1)
+    rgb=encoded+delta*factor[:,:,None]
+    corrected=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055).clip(0)**2.4)
+    return np.where(((factor>0)&np.any(delta!=0,axis=2))[...,None],corrected,linear)
+
+
+class ChromaRetry(Exception):
+    """Restart every strip on the CPU so the image has one precision path."""
+
 
 def grain_strips(image,grade,iso):return m9_grain.strips(image,grade.grain_iso or iso,grade.grain/100.,73129)
 
@@ -31,9 +106,14 @@ def grain_preview(linear,grade,iso,full_scale):
         rgb+=(grain.astype('f')-pixels)/(65535*max(1.,full_scale/1.7))
     return np.ascontiguousarray(np.rint(rgb*255).clip(0,255).astype('uint8'))
 
-def preview_codes(codes,grade,iso,full_scale):
-    if not grade.grain:return np.rint(codes/np.float32(257)).astype('uint8')
-    result=np.empty(codes.shape,'uint8');top=0;attenuation=1/max(1.,full_scale/1.7)
+def preview_codes(codes,grade,iso,full_scale,*,high_precision=False):
+    if not grade.grain:return codes if high_precision else np.rint(codes/np.float32(257)).astype('uint8')
+    result=np.empty(codes.shape,'uint16' if high_precision else 'uint8')
+    top=0;attenuation=1/max(1.,full_scale/1.7)
     for grain in grain_strips(codes,grade,iso):
-        bottom=top+len(grain);base=codes[top:bottom];result[top:bottom]=np.rint((base+(grain.astype('f')-base)*attenuation)/257).clip(0,255).astype('uint8');top=bottom
+        bottom=top+len(grain);base=codes[top:bottom]
+        view=base+(grain.astype('f')-base)*attenuation
+        if high_precision:result[top:bottom]=np.rint(view).clip(0,65535).astype('uint16')
+        else:result[top:bottom]=np.rint(view/257).clip(0,255).astype('uint8')
+        top=bottom
     return result

@@ -7,6 +7,69 @@
 #include <unistd.h>
 #include <android/log.h>
 #include "compact.hpp"
+#include "packed10.hpp"
+#include <arm_neon.h>
+
+// Classic's 31x31 global L1 search. Both matrices are uint8 after the
+// original NumPy conversion. x0,y0 are half-guide offsets at shift (-15,-15).
+extern "C" __attribute__((visibility("default"))) int n7_coarse(
+        const uint8_t* ref,const uint8_t* half,uint32_t* costs,
+        int h,int w,int rows,int cols,int y0,int x0) {
+    if (!ref || !half || !costs || h<=0 || w<=0 || h>4096 || w>4096 ||
+        x0<0 || y0<0 || x0+4LL*(w-1)+30>=cols || y0+4LL*(h-1)+30>=rows) return 0;
+    try {
+        // Each phase is independent. Keep the scratch allocations outside
+        // the parallel section so allocation failure can use the CV fallback.
+        const int pitch=w+7;
+        const size_t plane=size_t(pitch)*(h+7);
+        std::vector<uint8_t> scratch(3*plane);
+        #pragma omp parallel for num_threads(3) schedule(static)
+        for(int group=0; group<3; ++group) {
+            auto* tmp=scratch.data()+group*plane;
+            for(int phase=group;phase<16;phase+=3) {
+                int dx=phase%4,dy=phase/4;
+                for(int y=0;y<h+(30-dy)/4;++y) {
+                    const auto* src=half+size_t(y0+4*y+dy)*cols+x0+dx;
+                    auto* row=tmp+size_t(y)*pitch;
+                    for(int x=0;x<w+(30-dx)/4;++x)row[x]=src[4*x];
+                }
+                for(int sy=dy;sy<31;sy+=4)for(int sx=dx;sx<31;sx+=4) {
+                    uint32x4_t sum=vdupq_n_u32(0);
+                    uint32_t tail=0;
+                    for(int y=0;y<h;++y) {
+                        const auto* a=ref+size_t(y)*w;
+                        const auto* b=tmp+size_t(y+sy/4)*pitch+sx/4;
+                        int x=0;
+                        for(;x+16<=w;) {
+                            // At most 128 * 2 * 255 per u16 lane.
+                            uint16x8_t acc=vdupq_n_u16(0);
+                            const int end=std::min(x+2048,w);
+                            for(;x+16<=end;x+=16)
+                                acc=vpadalq_u8(acc,vabdq_u8(vld1q_u8(a+x),vld1q_u8(b+x)));
+                            sum=vpadalq_u16(sum,acc);
+                        }
+                        for(;x<w;++x)tail+=std::abs(int(a[x])-int(b[x]));
+                    }
+                    costs[sy*31+sx]=vaddvq_u32(sum)+tail;
+                }
+            }
+        }
+        return 1;
+    } catch(const std::exception&) {return 0;}
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_com_prismraw_camera_N7Job_expandRaw10(
+        JNIEnv* env,jclass,jobject input,jobject output,jint w,jint h) {
+    const jlong n=jlong(w)*h;
+    if (!input || !output || w<4 || h<2 || w%4 || h%2 || n>0x3fffffff ||
+        env->GetDirectBufferCapacity(input)!=n/4*5 || env->GetDirectBufferCapacity(output)!=n*2)
+        return JNI_FALSE;
+    auto* src=static_cast<const unsigned char*>(env->GetDirectBufferAddress(input));
+    auto* dst=static_cast<unsigned short*>(env->GetDirectBufferAddress(output));
+    if (!src || !dst || (uintptr_t(dst)&1)) return JNI_FALSE;
+    n7::unpack10(src,dst,unsigned(n/4));
+    return JNI_TRUE;
+}
 
 // Phase-specific precomputed LUTs come from the exact same NumPy path used by Classic.
 // Keeping both input and output contiguous removes four strided array gathers per frame.

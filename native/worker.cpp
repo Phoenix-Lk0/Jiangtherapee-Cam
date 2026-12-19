@@ -53,7 +53,8 @@ struct Runtime {
     decltype(&::LiteRtRunCompiledModel) LiteRtRunCompiledModel;
     decltype(&::LiteRtSetOptionsHardwareAccelerators) LiteRtSetOptionsHardwareAccelerators;
     decltype(&::LiteRtUnlockTensorBuffer) LiteRtUnlockTensorBuffer;
-    Runtime() : library(dlopen("libLiteRt.so", RTLD_NOW | RTLD_LOCAL)) {
+    explicit Runtime(const std::string& libraries)
+        : library(dlopen((libraries + "/libLiteRt.so").c_str(), RTLD_NOW | RTLD_LOCAL)) {
         if (!library) throw std::runtime_error(std::string("Load LiteRT: ") + dlerror());
         try {
             bind(LiteRtCompiledModelIsNonCpuFullyAccelerated, "LiteRtCompiledModelIsNonCpuFullyAccelerated");
@@ -94,10 +95,6 @@ struct Runtime {
     }
 };
 
-Runtime& runtime() {
-    static Runtime instance;
-    return instance;
-}
 
 void check(LiteRtStatus status, const char* operation) {
     if (status != kLiteRtStatusOk)
@@ -111,8 +108,9 @@ struct Shape {
 using Layout = std::array<Shape,3>;
 class Model {
     Layout layout;
-    Runtime& api = runtime();
+    Runtime api;
 public:
+    explicit Model(const std::string& libraries) : api(libraries) {}
     void open(int fd, size_t offset, size_t length, const std::string& libraries, bool npu,
               const char* cacheDir, const Layout& expected, bool prior) {
         layout = expected;
@@ -288,7 +286,7 @@ int main(int argc, char** argv) {
         if (fd<0 || fstat(fd,&st) || offset>=st.st_size || !length || length>st.st_size-offset)
             throw std::runtime_error("Invalid model slice");
         std::string libs(argv[1]);
-        Model model;
+        Model model(libs);
         model.open(fd,offset,length,libs,npu,argv[7],shapes,prior);
         status('R');
         char operation;

@@ -1,22 +1,26 @@
-# Jiangtherapee Cam · JCam 10.1
+# Jiangtherapee Cam · JCam 11.3
 
-[下载 Android APK](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/download/v10.1/JCam-10.1.apk) · [更新日志和校验文件](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/tag/v10.1) · [构建指南](BUILD.md)
+[下载 JCam 11.3（夸克网盘）](https://pan.quark.cn/s/5251b1b8ca97) · [版本说明](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/tag/v11.3)
 
-适用于 Android 10 及以上的 ARM64 设备。版本码 70，基于 8.6.0。请从 Release 的 Assets 下载签名 APK。
+Android 10 及以上，ARM64，版本码 83。已装 11.3 的用户可通过版本码区分这次更新。
 
-- JSR N7 使用 EMA 197000 权重，改进多帧处理、骁龙缓存复用和天玑兼容路径。天玑设备尚待真机验证。
-- JTL 改进 RAW 高光处理，减少亮部发粉，加快导出。
-- 修复部分照片导出后的 EXIF 丢失、方向异常、发灰和红色偏棕问题。
+- 左上角可选单帧、JSR-Nano 和 Night。Night 使用高感验证误差最低的 601750 步模型，最长曝光时间允许比安全快门长一档。
+- 首次打开会显示 Nano 重建、帧检查和 Night 的准备进度。准备期间仍可用单帧。新 Night 模型首次加载时需要重新生成加速缓存。
+- JTL 支持自动曝光和加速导出，亮度在打开编辑器和重置时归零。加速失败时可回退到旧版显影。
+
+安装包 SHA-256 为 `21af2d0e9b127c621ba55b81931ef544138d707f6920ed68c7877998fbe797cc`。GitHub 本次只发布源码和说明，安装包请从上方夸克链接下载。仓库不含模型权重、设备推理缓存或签名私钥。
 
 ## 源码
 
 - [Java 客户端和 N7](app/src/com/prismraw/camera/) · [相机与界面 Smali](app/smali/com/prismraw/camera/) · [Android 资源](app/res/)
 - [原生处理与推理](native/) · [OpenCL 内核](app/assets/n7v5/kernels.cl) · [JSR-SF](mobile-jsr-sf/) · [JTL](mobile-jtl/jtl/) · [M9](m9/)
-- [发行包清单](source-manifest.json) · [构建核对](docs/BUILD_VALIDATION.json) · [组件声明](third_party/README.md) · [测试](tests/)
+- [发行包清单](source-manifest.json) · [组件声明](third_party/README.md) · [测试](tests/)
 
-10.1 的部分 Android 代码直接在 8.6 发行包上维护，仓库保留对应 Smali。客户端可以从 Java 和 Smali 重建。构建需要官方 APK 提供模型、运行时和沿用的预编译库，包括相机采集桥接库。详见[构建范围](BUILD.md)。
+[Night 网络与导出](tools/export_night.py) · [Nano 网络](tools/reference/network.py) · [Nano 导出](tools/export_n7v5.py) · [输入输出规格](docs/model-io.json)
 
 ## 历史版本
+
+[JCam 10.1 发布记录](https://github.com/y-g-jiang/Jiangtherapee-Cam/releases/tag/v10.1)
 
 ## JCam V8
 
@@ -33,7 +37,7 @@ JSR N7 在 RAW 配准后估计噪声，改善长焦暗光下的曝光。点按�
 - 在相册点「开始 JTL 显影」，从系统文件选择器导入一张 RAW。小米 14 已验证松下 RW2 和尼康 NEF。
 - 一瞬加快 RAW 色彩转换，并修复部分 Android 系统上的权限误报。
 
-适用于 Android 10+ ARM64。内部版本为 7.0.0，版本码为 35。[构建说明](https://github.com/y-g-jiang/Jiangtherapee-Cam/blob/8678b090634c0dd0e11d93d14178c79ac9f1b541/BUILD.md#jcam-v7)
+适用于 Android 10+ ARM64。内部版本为 7.0.0，版本码为 35。
 
 ## JCAMR6.4.3 · JTL 提速与一瞬兼容性更新
 
@@ -45,7 +49,7 @@ JSR N7 在骁龙设备优先尝试 HTP，在天玑设备优先尝试 NeuroPilot 
 
 JTL 加快 10 位 Linear DNG 导出，并在使用显影回放时再生成分析图。一瞬的 RAW 处理在骁龙优先使用 HTP，在天玑依次尝试 APU、GPU 和 CPU。
 
-此预发布版适用于 Android 10+ ARM64，内部版本为 6.4.3（版本码 31）。R6.4 和 R6.4.1 用户可下载 APK 覆盖安装一次，以启用后续更新提醒。[构建说明](https://github.com/y-g-jiang/Jiangtherapee-Cam/blob/8678b090634c0dd0e11d93d14178c79ac9f1b541/BUILD.md#jcamr643)
+此预发布版适用于 Android 10+ ARM64，内部版本为 6.4.3（版本码 31）。R6.4 和 R6.4.1 用户可下载 APK 覆盖安装一次，以启用后续更新提醒。
 
 ## code27 历史版本
 

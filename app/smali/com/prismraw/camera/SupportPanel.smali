@@ -260,7 +260,7 @@
     invoke-static {v0, v3}, Lcom/prismraw/camera/Ui;->gap(Landroid/widget/LinearLayout;I)V
 
     .line 35
-    const-string v0, "JCam 10.1 \u662f\u6708\u5ea6\u4ed8\u8d39\u8f6f\u4ef6\uff0c\u4f46\u4e0d\u4ed8\u8d39\u4e5f\u4e0d\u9501\u4efb\u4f55\u529f\u80fd\u3002"
+    const-string v0, "JCam 11.3 \u662f\u6708\u5ea6\u4ed8\u8d39\u8f6f\u4ef6\uff0c\u4f46\u4e0d\u4ed8\u8d39\u4e5f\u4e0d\u9501\u4efb\u4f55\u529f\u80fd\u3002"
 
     const v4, -0xd9c1ca
 
@@ -658,7 +658,7 @@
 
     move-result-object v0
 
-    const-string v1, "JCam 10.1"
+    const-string v1, "JCam 11.3"
 
     const/16 v2, 0xc
 

@@ -132,7 +132,7 @@ public final class JCamApplication extends Application implements Application.Ac
         if(a.isFinishing()||a.isDestroyed()||(supportPanel!=null&&supportPanel.dialog.isShowing()))return;
         final SupportPanel next=new SupportPanel(a,()->{if(supportPanel!=null&&supportPanel.owner==a)supportPanel=null;main.post(this::showNotice);});
         supportPanel=next;next.show();prefs.edit().putString("support-month",java.time.YearMonth.now().toString()).apply();
-        if(checked&&release!=null&&LaunchPolicy.update(installed,release.optString("version"))){next.update(release.optString("title","JCam 10.1 更新"),downloadUrl(release));presented=true;}
+        if(checked&&release!=null&&LaunchPolicy.update(installed,release.optString("version"))){next.update(release.optString("title","JCam 11.3 更新"),downloadUrl(release));presented=true;}
     }
     private void showNotice() {
         Activity a=resumed;
@@ -141,7 +141,7 @@ public final class JCamApplication extends Application implements Application.Ac
         if(!checked||presented||release==null||!LaunchPolicy.update(installed,release.optString("version")))return;
         presented=true;
         if(supportPanel!=null&&supportPanel.closing){presented=false;return;}
-        if(supportPanel!=null&&supportPanel.dialog.isShowing()){supportPanel.update(release.optString("title","JCam 10.1 更新"),downloadUrl(release));return;}
+        if(supportPanel!=null&&supportPanel.dialog.isShowing()){supportPanel.update(release.optString("title","JCam 11.3 更新"),downloadUrl(release));return;}
         AlertDialog.Builder b=new AlertDialog.Builder(a);
         {
             String title=release.optString("title","");

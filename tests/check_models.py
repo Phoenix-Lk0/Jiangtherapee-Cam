@@ -13,21 +13,24 @@ def at(x,k,i):return ptr(ptr(field(x,k))+4*(i+1))
 def text(x,k):
  p=ptr(field(x,k));return b[p+4:p+4+get(p)].decode()
 apk=Path(sys.argv[1])
-spec=json.loads((ROOT/'docs/ema197000.json').read_text())['assets']
-z=zipfile.ZipFile(apk)
-for name,sha in spec.items():
- if hashlib.sha256(z.read('assets/n7v5/'+name)).hexdigest()!=sha:
-  raise ValueError('Unexpected model: '+name)
+spec=json.loads((ROOT/'source-manifest.json').read_bytes())['entries']
+def relevant(name):
+ return (name.startswith('assets/n7v5/') and name.endswith('.tflite') or
+         name.startswith(('assets/n7-nezha/', 'assets/nezha112/')) and name.endswith('.bin'))
 graphs={}
-for name in ['frame','prior','prior-compatible']:
- b=z.read('assets/n7v5/'+name+'.tflite');g=at(ptr(0),2,0)
- io=[(text(at(g,0,i),3),vector(at(g,0,i),0)) for i in vector(g,1)+vector(g,2)]
- print(name,io)
- graphs[name]=io
-if json.loads((ROOT/'docs/model-io.json').read_text())!=json.loads(json.dumps(graphs)):
+with zipfile.ZipFile(apk) as z:
+ expected=set(filter(relevant,spec))
+ if set(filter(relevant,z.namelist())) != expected or any('night602' in k for k in z.namelist()):
+  raise ValueError('Unexpected N7 or Night assets')
+ for name in sorted(expected):
+  b=z.read(name)
+  if hashlib.sha256(b).hexdigest()!=spec[name]:
+   raise ValueError('Unexpected file: '+name)
+  if name.endswith('.tflite'):
+   g=at(ptr(0),2,0)
+   io=[(text(at(g,0,i),3),vector(at(g,0,i),0)) for i in vector(g,1)+vector(g,2)]
+   print(name,io)
+   graphs[Path(name).stem]=io
+if json.loads((ROOT/'docs/model-io.json').read_bytes())!=json.loads(json.dumps(graphs)):
  raise ValueError('Unexpected model shapes')
-for name,sha in json.loads((ROOT/'docs/contexts197.json').read_text()).items():
- if hashlib.sha256(z.read('assets/n7-nezha/'+name)).hexdigest()!=sha:
-  raise ValueError('Unexpected QNN context: '+name)
-z.close()
-print('Verified N7 models, shapes and contexts')
+print('Verified N7 and Night models, shapes and contexts')

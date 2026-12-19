@@ -46,7 +46,7 @@ def raw_page(doc):
         return None
     while pending:
         page = pending.pop(0)
-        if page.photometric == 34892 and page.samplesperpixel == 3 and not page.subfiletype & 1:
+        if page.photometric == 34892 and page.samplesperpixel in (1, 3) and not page.subfiletype & 1:
             return page
         if page.pages is not None:
             pending.extend(page.pages)
@@ -214,12 +214,16 @@ def normalization(page, active):
     top, left, bottom, right = active
     repeat = values(page.tags, 50713, [1, 1]).astype(int)
     black = values(page.tags, 50714, [0])
-    if min(repeat) < 1 or max(repeat) > max(page.shape[:2]):
+    if page.samplesperpixel == 1 and tuple(repeat) == (1,):
+        # Some monochrome cameras write a scalar for the constant black level.
+        repeat = (1, 1)
+    if len(repeat) != 2 or min(repeat) < 1 or max(repeat) > max(page.shape[:2]):
         raise ValueError('Linear DNG: invalid black level repeat dimensions')
-    if black.size in (1, 3):
-        black = np.broadcast_to(black, (*repeat, 3))
+    channels = page.samplesperpixel
+    if black.size in (1, channels):
+        black = np.broadcast_to(black, (*repeat, channels))
     else:
-        black = black.reshape(*repeat, 3)
+        black = black.reshape(*repeat, channels)
     delta_x = values(page.tags, 50715, np.zeros(right - left))
     delta_y = values(page.tags, 50716, np.zeros(bottom - top))
     if len(delta_x) != right - left or len(delta_y) != bottom - top:
@@ -229,7 +233,7 @@ def normalization(page, active):
     peak = (black[:len(max_y), :len(max_x)] + np.asarray(max_x)[None, :, None]
             + np.asarray(max_y)[:, None, None]).max(axis=(0, 1))
     span = values(page.tags, 50717, (1 << page.bitspersample) - 1) - peak
-    if span.shape != (3,) or np.any(span <= 0):
+    if span.shape != (channels,) or np.any(span <= 0):
         raise ValueError('Linear DNG: invalid black or white level')
     table = values(page.tags, 50712)
     return black.astype('f'), delta_x.astype('f'), delta_y.astype('f'), (1 / span).astype('f'), table
@@ -237,11 +241,20 @@ def normalization(page, active):
 
 def packed_rows(path, page, top, height):
     width = page.imagewidth
+    channels = page.samplesperpixel
     bits = page.bitspersample
-    stride = (width * 3 * bits + 7) // 8
+    stride = (width * channels * bits + 7) // 8
     if not 8 < bits < 16 or page.fillorder != 1:
         raise ValueError('Linear DNG: unsupported packed sample format')
-    shifts = np.arange(width * 3, dtype=np.int32) * bits
+    import ctypes as ct, os
+    unpack=None
+    if bits==10 and os.environ.get('JTL_APK') and os.environ.get('JTL_LIB') and not os.environ.get("JTL_SAFE"):
+        import edge_sampling
+        unpack=getattr(edge_sampling.native(),'jtl_unpack10',None)
+        if unpack:
+            unpack.argtypes=[ct.c_char_p,ct.c_size_t,ct.c_void_p,ct.c_size_t,ct.c_size_t,ct.c_size_t]
+            unpack.restype=ct.c_int
+    shifts = np.arange(width * channels, dtype=np.int32) * bits
     starts, shifts = shifts // 8, 24 - bits - shifts % 8
     end = top + height
     with path.open('rb') as stream:
@@ -259,20 +272,26 @@ def packed_rows(path, page, top, height):
                 data = stream.read(count * stride)
                 if len(data) != count * stride:
                     raise ValueError('Linear DNG: incomplete packed strip')
+                if unpack:
+                    values10=np.empty((count,width,channels),np.uint16)
+                    if unpack(data,len(data),values10.ctypes.data,values10.size,width*channels,count):
+                        yield y,values10
+                        continue
                 rows = np.pad(np.frombuffer(data, np.uint8).reshape(count, stride), ((0, 0), (0, 2)))
                 words = rows[:, starts].astype('uint32') << 16
                 words |= rows[:, starts + 1].astype('uint32') << 8
                 words |= rows[:, starts + 2]
                 words >>= shifts.astype('uint32')
                 words &= (1 << bits) - 1
-                yield y, words.astype(np.uint16).reshape(count, width, 3)
+                yield y, words.astype(np.uint16).reshape(count, width, channels)
 
 
 def raster_rows(path, page, top, height):
     if page.is_memmappable:
         # SubIFD indexes are relative to their parent. Use the selected IFD's byte offset.
         dtype = page.dtype.newbyteorder(page.parent.byteorder)
-        image = np.memmap(path, mode='r', dtype=dtype, offset=page.dataoffsets[0], shape=page.shape)
+        shape = (page.imagelength, page.imagewidth, page.samplesperpixel)
+        image = np.memmap(path, mode='r', dtype=dtype, offset=page.dataoffsets[0], shape=shape)
         try:
             for y in range(top, top + height, 64):
                 yield y, image[y:min(top + height, y + 64)]
@@ -284,7 +303,8 @@ def raster_rows(path, page, top, height):
         return
     software = page.parent.pages[0].tags.get(305)
     if (page.compression == 7 and page.bitspersample == 16 and not page.is_tiled
-            and page.planarconfig == 1 and getattr(software, 'value', '') == 'JCam N7 V5'):
+            and page.planarconfig == 1 and page.samplesperpixel == 3
+            and getattr(software, 'value', '') == 'JCam N7 V5'):
         rows = page.rowsperstrip
         with path.open('rb') as stream:
             for index in range(top // rows, (top + height - 1) // rows + 1):
@@ -294,7 +314,10 @@ def raster_rows(path, page, top, height):
                 data = stream.read(length)
                 if len(data) != length:
                     raise ValueError('Linear DNG: incomplete lossless JPEG strip')
-                yield y, decode_rgb16(data, page.imagewidth, min(rows, page.imagelength - y))
+                rgb = decode_rgb16(data, page.imagewidth, min(rows, page.imagelength - y))
+                if rgb.dtype != np.uint16 or rgb.shape != (min(rows, page.imagelength - y), page.imagewidth, 3):
+                    raise ValueError('Linear DNG: invalid lossless JPEG strip layout')
+                yield y, rgb
         return
     # Use the TIFF codecs for non-contiguous strips and tiles. A tile row is the largest
     # intermediate raster. Sort by IFD index, since file offset order can differ.
@@ -309,7 +332,8 @@ def raster_rows(path, page, top, height):
                 slab = None
             if slab is None:
                 row = y
-                slab = np.empty((min(len(segment[0]), page.imagelength - y), page.imagewidth, 3), segment.dtype)
+                slab = np.empty((min(len(segment[0]), page.imagelength - y), page.imagewidth,
+                                 page.samplesperpixel), segment.dtype)
             columns = min(segment.shape[2], page.imagewidth - x)
             slab[:, x:x+columns] = segment[0, :len(slab), :columns]
         if slab is not None:
@@ -454,7 +478,6 @@ def read(path, edge, cancelled, progress=None, *, info=None):
             raise ValueError('Linear DNG: unsupported RGB sample layout')
         tags = {**{t.code: t for t in doc.pages[0].tags.values()}, **{t.code: t for t in page.tags.values()}}
         orientation = int(values(tags, 274, 1)[0])
-        matrix, wb = working_matrix(tags)
         active, rect = geometry(page)
         top, left, height, width = rect
         levels = normalization(page, active)
@@ -465,6 +488,19 @@ def read(path, edge, cancelled, progress=None, *, info=None):
         def source():
             return normalized_rows(path, page, rect, active, levels, cancelled)
 
+        if page.samplesperpixel == 1:
+            # A monochrome sensor has no channel balance or missing color to recover.
+            baseline = float(values(tags, 50730, 0)[0])
+            if not -127 < baseline < 127:
+                raise ValueError('Linear DNG: invalid monochrome exposure calibration')
+            gain = np.float32(2 ** baseline)
+            bands = ((y, np.repeat(gray * gain, 3, axis=2)) for y, gray, _ in source())
+            render_rows(bands, output, rect, np.eye(3, dtype=np.float32), cancelled, progress)
+            if info is not None:
+                info['monochrome'] = True
+            return oriented(output, orientation), max(width, height)
+
+        matrix, wb = working_matrix(tags)
         if getattr(tags.get(50708), 'value', None) in DEVELOPED_MODELS:
             if info is not None:
                 info['developed'] = True

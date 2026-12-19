@@ -757,7 +757,7 @@
     .line 45
     const/16 v7, 0x10e
 
-    const-string v13, "JCam 10.1: original NDK sensor capture"
+    const-string v13, "JCam 11.3: original NDK sensor capture"
 
     invoke-virtual {v12, v7, v13}, Lcom/prismraw/camera/ColorDng;->ascii(ILjava/lang/String;)V
 
@@ -833,7 +833,7 @@
     .line 53
     const/16 v3, 0x131
 
-    const-string v8, "JCam 10.1"
+    const-string v8, "JCam 11.3"
 
     invoke-virtual {v12, v3, v8}, Lcom/prismraw/camera/ColorDng;->ascii(ILjava/lang/String;)V
 

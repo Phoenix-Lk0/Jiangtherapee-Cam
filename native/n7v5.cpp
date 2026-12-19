@@ -263,8 +263,7 @@ public:
     Inference(JNIEnv* env, jobject model, U cells)
         : env(env), model(model), cells(cells), frameCells(cells == 32 ? 32 : cells + 8),
           trust(size_t(frameCells)*frameCells),
-          offset(2*trust.size()),
-          delta(size_t(cells)*cells*16*3) {
+          offset(2*trust.size()) {
         jclass cls = env->GetObjectClass(model);
         frameMethod = env->GetMethodID(cls, "frame", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V");
         priorMethod = env->GetMethodID(cls, "prior", "(Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;Ljava/nio/ByteBuffer;)V");
@@ -272,12 +271,10 @@ public:
         env->DeleteLocalRef(cls);
         trustBuffer = wrap(trust.data(), trust.size());
         offsetBuffer = wrap(offset.data(), offset.size());
-        deltaBuffer = wrap(delta.data(), delta.size());
     }
     ~Inference() {
         env->DeleteLocalRef(trustBuffer);
         env->DeleteLocalRef(offsetBuffer);
-        env->DeleteLocalRef(deltaBuffer);
     }
     void checkFrame(const float* input) {
         auto buffer = wrap(input, size_t(frameCells)*frameCells*17);
@@ -285,24 +282,27 @@ public:
         env->DeleteLocalRef(buffer);
         require(!env->ExceptionCheck(), "N7 V5 FrameCheck failed");
     }
-    void restore(const float* stats, const float* aux) {
+    void restore(const float* stats, const float* aux, float* delta) {
         auto statsBuffer = wrap(stats, statsCount());
         auto auxBuffer = wrap(aux, auxCount());
+        auto deltaBuffer = wrap(delta, deltaCount());
         run(priorMethod, statsBuffer, auxBuffer, deltaBuffer);
+        env->DeleteLocalRef(deltaBuffer);
         env->DeleteLocalRef(statsBuffer);
         env->DeleteLocalRef(auxBuffer);
         require(!env->ExceptionCheck(), "N7 V5 prior failed");
     }
     size_t statsCount() const { return size_t(cells)*cells*16*18; }
     size_t auxCount() const { return size_t(cells)*cells*24; }
+    size_t deltaCount() const { return size_t(cells)*cells*16*3; }
 
     const U cells, frameCells;
-    std::vector<float> trust, offset, delta;
+    std::vector<float> trust, offset;
 private:
     JNIEnv* env;
     jobject model;
     jmethodID frameMethod, priorMethod;
-    jobject trustBuffer, offsetBuffer, deltaBuffer;
+    jobject trustBuffer, offsetBuffer;
     jobject wrap(const float* data, size_t count) {
         auto buffer = env->NewDirectByteBuffer(const_cast<float*>(data), count * sizeof(float));
         require(buffer, "Cannot bind N7 V5 tensor buffer");
@@ -314,12 +314,15 @@ private:
 };
 
 class Pipeline {
+    using ReadMapping = decltype(std::declval<Brpx&>().mapRead(std::declval<const Buffer&>(), 0));
     struct Prepared {
         U fx, fy, fw, fh;
-        Buffer available, censored;
+        Buffer available;
         const Buffer* frameInputs;
         Lowpass lowpass;
         Inputs args;
+        std::optional<ReadMapping> mapped;
+        std::vector<std::unique_ptr<Brpx::PendingRead>> inputMaps;
     };
 
     struct ReferenceMix {
@@ -335,7 +338,7 @@ class Pipeline {
 
     struct Evidence {
         U fx, fy, fw, fh;
-        Buffer available, censored, confidence, offset;
+        Buffer available, confidence, offset;
         std::optional<ReferenceMix> referenceMix;
     };
 
@@ -410,7 +413,7 @@ private:
         const U4 image{w, h, frames, registration.reliability.empty() ? 1u : 0u};
         const I4 expected{int(sx), int(sy), int(ew), int(eh)};
         if(!fcInput) fcInput.emplace(gpu.hostBuffer(frameInputBytes(size_t(net.frameCells)*net.frameCells)));
-        Prepared p{fx, fy, fw, fh, floats(frames * 4 * cellPlane), floats(frames * 4 * cellPlane),
+        Prepared p{fx, fy, fw, fh, floats(frames * 4 * cellPlane),
                    &*fcInput,
                    {image, expected, {int(hy), int(hb-hy), 0, 0}},
                    {image, {gw, gh, w, h}, {x0, y0, fw, fh}, {(q.x-fx)/2, (q.y-fy)/2, pw, ph},
@@ -422,6 +425,45 @@ private:
     size_t frameInputBytes(size_t plane) const {
         const U maxFrames = raw.chunks.front().end;
         return std::max(1u, maxFrames - (raw.chunks.size() == 1 ? 1u : 0u)) * 17 * plane * sizeof(float);
+    }
+
+    // Keep the chunk sizes and accumulation order unchanged. On a 50-frame
+    // burst we can queue all FrameCheck inputs before the next expensive
+    // unfold and use HTP while the GPU is busy. Cap the extra working set.
+    bool queueNightInputs() {
+        if (frames<=20 || frames>50 || raw.chunks.size()<2 || noNightQueue) return false;
+        if (!extraInputs.empty()) return true;
+        const size_t bytes=size_t(net.frameCells)*net.frameCells*17*sizeof(float);
+        if (size_t(frames)*bytes>360ull*1024*1024) return false;
+        try {
+            for(size_t i=1;i<raw.chunks.size();++i){
+                const auto& c=raw.chunks[i];
+                extraInputs.emplace_back(gpu.hostBuffer(bytes*(c.end-c.first)));
+            }
+        } catch (const std::exception&) {
+            extraInputs.clear();
+            noNightQueue=true;
+            return false;
+        }
+        return true;
+    }
+
+    void prepareMapped(Rect q,bool night) {
+        prepared.emplace(prepareFrameInputs(q));
+        auto& t=*prepared;
+        // All writes to the shared low-pass scratch are in one in-order queue.
+        if(!night){
+            t.mapped.emplace(gpu.mapRead(*t.frameInputs,frameInputBytes(size_t(net.frameCells)*net.frameCells)));
+            return;
+        }
+        const size_t bytes=size_t(net.frameCells)*net.frameCells*17*sizeof(float);
+        t.inputMaps.emplace_back(std::make_unique<Brpx::PendingRead>(gpu,*t.frameInputs,frameInputBytes(size_t(net.frameCells)*net.frameCells)));
+        for(size_t i=1;i<raw.chunks.size();++i){
+            const auto& c=raw.chunks[i];
+            submitFrameInputs(t,c,extraInputs[i-1]);
+            t.inputMaps.emplace_back(std::make_unique<Brpx::PendingRead>(gpu,extraInputs[i-1],bytes*(c.end-c.first)));
+        }
+        gpu.flush();
     }
 
     void submitFrameInputs(const Prepared& tile, const RawBurst::Chunk& chunk, const Buffer& input) {
@@ -440,7 +482,7 @@ private:
         Inputs args = tile.args;
         args.range = {chunk.first, chunk.end, expectedOffset, net.frameCells};
         gpu.call("n7v5_frame_inputs_f32", net.frameCells, net.frameCells, chunk.values, chunk.flags, raw.reference(),
-                 raw.referenceFlags(), flow, reliability, expected, input, tile.available, tile.censored,
+                 raw.referenceFlags(), flow, reliability, expected, input, tile.available,
                  frameParameters, args);
     }
 
@@ -485,11 +527,11 @@ private:
         }
         frameMs += elapsed(start);
         return {inputs.fx, inputs.fy, inputs.fw, inputs.fh, std::move(inputs.available),
-                std::move(inputs.censored), std::move(confidence), std::move(offset), std::move(mix)};
+                std::move(confidence), std::move(offset), std::move(mix)};
     }
 
     Features prepareFeatures(Rect q, Evidence evidence, U slot) {
-        const auto& [fx, fy, fw, fh, available, censored, confidence, offset, mix] = evidence;
+        const auto& [fx, fy, fw, fh, available, confidence, offset, mix] = evidence;
         const U pw = q.w / 2, ph = q.h / 2, cellPlane = pw * ph;
         const U x2 = q.w * 2, y2 = q.h * 2, padded = net.cells * 4;
         const U gw = (w + 15) / 16, gh = (h + 15) / 16;
@@ -498,7 +540,6 @@ private:
         const auto& sum = workspace(moments[1], rgb);
         const auto& mx = workspace(moments[2], rgb);
         const auto& my = workspace(moments[3], rgb);
-        const auto& clipping = workspace(moments[4], rgb);
         const U4 query{q.x, q.y, q.w, q.h};
         if (!steerGradient) {
             const size_t side = 2 * net.cells;
@@ -508,12 +549,12 @@ private:
         gpu.call("n7v5_steer_gradient", q.w + 3, q.h + 3, guide, *steerGradient, U4{w, h, 0, 0}, query);
         gpu.call("n7v5_steer_precision", q.w + 1, q.h + 1, *steerGradient, *steerPrecision, query);
         Unfold up{{w, h, frames, 3}, {gw, gh, fw, fh}, query, {fx, fy, 0, 0}, cfa};
-        const auto& accumulated = workspace(unfoldState, raw.chunks.size() > 1 ? rgb * 10 : 1);
+        const auto& accumulated = workspace(unfoldState, raw.chunks.size() > 1 ? rgb * 4 : 1);
         for (const auto& chunk : raw.chunks) {
             up.origin.z = chunk.first;
             up.origin.w = chunk.end;
             gpu.call("n7v5_unfold", x2, y2, chunk.values, chunk.flags, flow, confidence, offset,
-                     *steerPrecision, weight, sum, mx, my, clipping, accumulated, up);
+                     *steerPrecision, weight, sum, mx, my, accumulated, up);
         }
         auto physical = fill(sum, weight, q);
         auto packed = floats(3*cellPlane), cellAmp = floats(cellPlane), base = floats(3*cellPlane);
@@ -528,9 +569,9 @@ private:
                         cfa, order, alphaRgb, betaRgb, {1, 1, 1, 0}};
         gpu.call("n7v5_norm_pack", pw, ph, physical, packed, cellAmp, norm);
         gpu.call("n7v5_norm_base_amp", pw, ph, packed, cellAmp, base, amp, sigma, norm);
-        gpu.call("n7v5_norm_statistics_f32", padded, padded, physical, weight, sum, mx, my, clipping, base, amp, stats, norm);
+        gpu.call("n7v5_norm_statistics_f32", padded, padded, physical, weight, sum, mx, my, base, amp, stats, norm);
         gpu.call("n7v5_norm_auxiliary_f32", net.cells, net.cells, raw.reference(), raw.referenceFlags(),
-                 reliability, available, censored,
+                 reliability, available,
                  confidence, physical, base, amp, sigma, aux, valid, norm);
         return {std::move(physical), std::move(amp), std::move(sigma), std::move(valid), slot,
                 std::move(evidence.referenceMix)};
@@ -618,16 +659,23 @@ public:
         auto features = ahead ? std::move(*ahead) : prepareFeatures(q, evaluateFrames(q), 0);
         ahead.reset();
         featureMs += elapsed(start);
-        std::optional<Evidence> nextEvidence;
-        if (next) nextEvidence.emplace(evaluateFrames(*next));
+        std::optional<Evidence> nextEvidence=std::move(queuedEvidence);
+        queuedEvidence.reset();
+        if (next && !nextEvidence) nextEvidence.emplace(evaluateFrames(*next));
         const auto& [physical, amp, sigma, valid, slot, mix] = features;
         const auto coverage = mix ? referenceCoverage(core, *mix) : std::nullopt;
         const U nextSlot = 1 - slot;
+        // Map the future FrameCheck tensor before the expensive unfold. This
+        // lets HTP consume it while the GPU is still finishing the current
+        // output. Chunked frames retain the original alternating buffers.
+        const bool night = afterNext && queueNightInputs();
+        const bool overlap = night || (afterNext && frames > 1 && frames <= 20 && raw.chunks.size()==1);
         const auto prepareNext = [&, nextSlot] {
             const auto submitted = Clock::now();
+            if (overlap) prepareMapped(*afterNext,night);
             ahead.emplace(prepareFeatures(*next, std::move(*nextEvidence), nextSlot));
             nextEvidence.reset();
-            if (afterNext && frames <= 20) prepared.emplace(prepareFrameInputs(*afterNext));
+            if (!overlap && afterNext && frames <= 20) prepared.emplace(prepareFrameInputs(*afterNext));
             gpu.flush();
             lookaheadMs += elapsed(submitted);
         };
@@ -637,38 +685,53 @@ public:
         }
         const auto& [stats, aux] = *tensors[slot];
         start = Clock::now();
+        // The previous tile's readback is complete. Bind the network output
+        // to this same OpenCL allocation, with a conventional upload fallback.
+        const size_t deltaBytes = net.deltaCount()*sizeof(float);
+        if (!residual) residual.emplace(gpu.hostBuffer(deltaBytes));
         {
             auto statsMap = gpu.mapRead(stats, net.statsCount()*sizeof(float));
             auto auxMap = gpu.mapRead(aux, net.auxCount()*sizeof(float));
             const auto* statsData = stage(stats, statsMap.get(), net.statsCount(), statsFallback);
             const auto* auxData = stage(aux, auxMap.get(), net.auxCount(), auxFallback);
+            auto* delta = static_cast<float*>(gpu.writeMap(*residual, deltaBytes));
+            if (!delta) deltaFallback.resize(net.deltaCount());
+            else ++mappedResiduals;
             featureMs += elapsed(start);
-            start = Clock::now();
-            std::future<void> lookahead;
-            if (next) {
-                // The host can queue future OpenCL work while the current tile is on HTP.
-                // Both paths keep their own tensor slot until this submission joins.
-                lookahead = std::async(std::launch::async, prepareNext);
-            }
-            start = Clock::now();
-            net.restore(statsData, auxData);
-            priorMs += elapsed(start);
-            if (lookahead.valid()) {
+            try {
+                std::future<void> lookahead;
+                if (next) lookahead = std::async(std::launch::async, prepareNext);
                 start = Clock::now();
-                lookahead.get();
-                lookaheadWaitMs += elapsed(start);
+                net.restore(statsData, auxData, delta ? delta : deltaFallback.data());
+                priorMs += elapsed(start);
+                if (lookahead.valid()) {
+                    start = Clock::now();
+                    lookahead.get();
+                    lookaheadWaitMs += elapsed(start);
+                }
+            } catch (...) {
+                gpu.finishMap(*residual, delta);
+                throw;
             }
+            start = Clock::now();
+            if (delta) gpu.finishMap(*residual, delta);
+            else gpu.write(*residual, deltaFallback.data(), deltaBytes);
         }
-        start = Clock::now();
         const U pw = q.w / 2, ph = q.h / 2, padded = net.cells * 4;
         const U x2 = core.w * 2, y2 = core.h * 2;
         const size_t rgb = size_t(x2) * y2 * 3;
-        auto residual = floats(net.delta.size(), net.delta.data());
-        auto output = floats(rgb), failure = gpu.zeros(sizeof(U));
+        const auto& output = workspace(outputScratch, rgb);
+        auto failure = gpu.zeros(sizeof(U));
         const Finish p{{pw, ph, padded, padded}, {2*(core.x-q.x), 2*(core.y-q.y), x2, y2},
                        {std::sqrt(betaRgb.x), std::sqrt(betaRgb.y), std::sqrt(betaRgb.z), 0},
                        {1, 1, 1, 0}};
-        gpu.dispatch("n7v5_apply_residual", x2, y2, 3, physical, residual, amp, sigma, valid, output, failure, p);
+        gpu.dispatch("n7v5_apply_residual", x2, y2, 3, physical, *residual, amp, sigma, valid, output, failure, p);
+        if (overlap && (night || prepared->mapped->get())) {
+            gpu.flush();
+            outputMs += elapsed(start);
+            queuedEvidence.emplace(evaluateFrames(*afterNext));
+            start=Clock::now();
+        }
         U bad;
         gpu.read(failure, &bad, sizeof(bad));
         require(!bad, "Nonfinite N7 V5 output");
@@ -681,7 +744,7 @@ public:
 
     double frameMs = 0, featureMs = 0, priorMs = 0, outputMs = 0, frameInferenceMs = 0, lookaheadMs = 0;
     double lookaheadWaitMs = 0;
-    U mappedInputs = 0, copiedInputs = 0;
+    U mappedInputs = 0, copiedInputs = 0, mappedResiduals = 0;
     double referenceMs = 0;
     U referenceTiles = 0, priorSkippedTiles = 0;
     const char* referenceBackend() const { return referenceDecoder().backend(); }
@@ -722,12 +785,18 @@ private:
     }
     F4 alpha[MaxFrames], beta[MaxFrames], alphaRgb, betaRgb;
     std::optional<Buffer> fcInput;
+    std::vector<Buffer> extraInputs;
+    bool noNightQueue=false;
+    std::optional<Buffer> residual;
+    Scratch outputScratch;
+    std::vector<float> deltaFallback;
     std::optional<Prepared> prepared;
+    std::optional<Evidence> queuedEvidence;
     std::optional<Features> ahead;
     Buffer guide{nullptr, nullptr}, frameParameters{nullptr, nullptr};
     std::optional<Buffer> steerGradient, steerPrecision;
     Scratch lowpassHorizontal, lowpassVertical, motionResidual, motionRejected, unfoldState;
-    std::array<Scratch, 5> moments;
+    std::array<Scratch, 4> moments;
     std::array<std::optional<Tensors>, 2> tensors;
     std::vector<float> frameFallback, statsFallback, auxFallback, confidenceStore, offsetStore;
 
@@ -765,15 +834,20 @@ private:
         auto& confidence=confidenceStore;
         auto& shifts=offsetStore;
         std::optional<Buffer> second;
-        if(raw.chunks.size()>1) second.emplace(gpu.hostBuffer(frameInputBytes(padded)));
+        const bool queued=!inputs.inputMaps.empty();
+        if(!queued && raw.chunks.size()>1) second.emplace(gpu.hostBuffer(frameInputBytes(padded)));
         for (size_t group = 0; group < raw.chunks.size(); ++group) {
             const auto& chunk = raw.chunks[group];
             const U first = std::max(chunk.first, 1u);
-            const Buffer& current = group % 2 ? *second : *inputs.frameInputs;
+            const Buffer& current = queued && group ? extraInputs[group-1] :
+                                    (group % 2 ? *second : *inputs.frameInputs);
             const size_t count = std::max<size_t>(1, (chunk.end - first) * 17 * padded);
-            auto inputMap = gpu.mapRead(current, count*sizeof(float));
-            const float* all = stage(current, inputMap.get(), count, frameFallback);
-            if (group + 1 < raw.chunks.size()) {
+            std::optional<ReadMapping> inputMap;
+            if (!queued && !inputs.mapped) inputMap.emplace(gpu.mapRead(current, count*sizeof(float)));
+            const auto* pointer=queued ? inputs.inputMaps[group]->get() :
+                                (inputs.mapped ? inputs.mapped->get() : inputMap->get());
+            const float* all = stage(current, pointer, count, frameFallback);
+            if (!queued && group + 1 < raw.chunks.size()) {
                 submitFrameInputs(inputs, raw.chunks[group+1], group % 2 ? *inputs.frameInputs : *second);
                 gpu.flush();
             }
@@ -1108,7 +1182,8 @@ extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_prismraw_camera_N7Job_runNati
                        dngWriteMs,double(dngClipped),n7::DngRaster::Offset,n7::DngRaster::Black,
                         n7::DngRaster::Scale,n7::DngRaster::White,calibration.exposure,double(calibration.mapCount),
                        calibration.darktableEv,calibration.meterSamples,renderCpuMs,renderWaitMs,
-                       pipeline.lookaheadWaitMs,uploadMs,double(input.mappedChunks),prepareWaitMs,double(uploaded)};
+                       pipeline.lookaheadWaitMs,uploadMs,double(input.mappedChunks),prepareWaitMs,double(uploaded),
+                       double(pipeline.mappedResiduals)};
         auto result=env->NewDoubleArray(std::size(values));
         env->SetDoubleArrayRegion(result,0,std::size(values),values);
         return result;

@@ -5251,7 +5251,7 @@
     goto :goto_2
 
     :cond_5
-    const-string v1, "\u7cfb\u7edf\u6ca1\u6709\u5411 JCam 10.1 \u5f00\u653e\u6b64\u955c\u5934\u53ef\u7528\u7684\u666e\u901a RAW \u8fde\u62cd\u4e0e\u53d6\u666f\u7ec4\u5408\u3002"
+    const-string v1, "\u7cfb\u7edf\u6ca1\u6709\u5411 JCam 11.3 \u5f00\u653e\u6b64\u955c\u5934\u53ef\u7528\u7684\u666e\u901a RAW \u8fde\u62cd\u4e0e\u53d6\u666f\u7ec4\u5408\u3002"
 
     :goto_2
     return-object v1
@@ -5267,7 +5267,7 @@
 
     if-nez v0, :cond_0
 
-    const-string p0, "\u7cfb\u7edf\u6ca1\u6709\u5411 JCam 10.1 \u5f00\u653e\u6b64\u955c\u5934\u7684 Camera2 RAW \u8fde\u62cd\u63a5\u53e3\u3002"
+    const-string p0, "\u7cfb\u7edf\u6ca1\u6709\u5411 JCam 11.3 \u5f00\u653e\u6b64\u955c\u5934\u7684 Camera2 RAW \u8fde\u62cd\u63a5\u53e3\u3002"
 
     return-object p0
 

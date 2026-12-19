@@ -193,7 +193,7 @@
 
     const v1, -0xe6dedb
 
-    const-string v2, "JCam 10.1"
+    const-string v2, "JCam 11.3"
 
     invoke-static {p0, v2, v0, v1}, Lcom/prismraw/camera/Ui;->title(Landroid/content/Context;Ljava/lang/String;II)Landroid/widget/TextView;
 
@@ -243,7 +243,7 @@
 
     const-string v0, "\u5f53\u524d\u8fdb\u5ea6"
 
-    const-string v1, "\u5df2\u652f\u6301\u539f\u59cb\u62cd\u6444\u3001\u7167\u7247\u7ba1\u7406\u3001\u4e09\u5e27\u53ca\u4e5d\u5e27 HDR\u3001\u5149\u8c31\u80f6\u7247\u3001G \u9ed1\u767d\u548c JPEG \u5bfc\u51fa\u3002ToLeica \u5728\u672c\u673a\u8fd0\u884c\u751f\u52a8\u548c\u7ecf\u5178\u4e24\u5957\u7f51\u7edc\u3002"
+    const-string v1, "\u5df2\u652f\u6301\u539f\u59cb\u62cd\u6444\u3001\u7167\u7247\u7ba1\u7406\u3001\u4e09\u5e27\u53ca\u4e5d\u5e27 HDR\u3001\u5149\u8c31\u80f6\u7247\u3001G \u9ed1\u767d\u548c JPEG \u5bfc\u51fa\u3002JTL \u5728\u672c\u673a\u8fd0\u884c\u5f95\u5361\u751f\u52a8\u7f51\u7edc\u3002"
 
     invoke-direct {p0, v0, v1}, Lcom/prismraw/camera/WorkspaceActivity;->article(Ljava/lang/String;Ljava/lang/String;)V
 
@@ -523,7 +523,7 @@
 
     invoke-virtual {v0, v2}, Landroid/widget/LinearLayout;->setBackground(Landroid/graphics/drawable/Drawable;)V
 
-    const-string v2, "JCam 10.1 MEMBERSHIP"
+    const-string v2, "JCam 11.3 MEMBERSHIP"
 
     const v5, -0x564501
 
@@ -712,7 +712,7 @@
 
     const-string v8, "camera"
 
-    const-string v9, "\u5173\u4e8e JCam 10.1"
+    const-string v9, "\u5173\u4e8e JCam 11.3"
 
     const-string v10, ""
 
@@ -1720,7 +1720,7 @@
 
     invoke-virtual {v0, v1}, Landroid/widget/LinearLayout;->setBackground(Landroid/graphics/drawable/Drawable;)V
 
-    const-string v1, "JCam 10.1 / MEMBER"
+    const-string v1, "JCam 11.3 / MEMBER"
 
     const v3, -0x564501
 
@@ -2321,12 +2321,12 @@
     :goto_1
     packed-switch v0, :pswitch_data_0
 
-    const-string v0, "JCam 10.1"
+    const-string v0, "JCam 11.3"
 
     return-object v0
 
     :pswitch_0
-    const-string v0, "\u5173\u4e8e JCam 10.1"
+    const-string v0, "\u5173\u4e8e JCam 11.3"
 
     return-object v0
 
@@ -3146,13 +3146,13 @@
 
     const-string v0, "ToLeica \u672c\u673a\u663e\u5f71"
 
-    const-string v1, "\u751f\u52a8\u3001\u7ecf\u5178\u3001\u66f2\u7ebf\u3001\u9897\u7c92\u53ca\u5168\u5c3a\u5bf8\u5bfc\u51fa\u90fd\u5728\u624b\u673a\u4e0a\u5b8c\u6210\u3002\u539f\u7247\u4e0e\u663e\u5f71\u7279\u5f81\u7559\u5728\u672c\u673a\u3002"
+    const-string v1, "\u751f\u52a8\u3001\u66f2\u7ebf\u3001\u9897\u7c92\u53ca\u5168\u5c3a\u5bf8\u5bfc\u51fa\u90fd\u5728\u624b\u673a\u4e0a\u5b8c\u6210\u3002\u539f\u7247\u4e0e\u663e\u5f71\u7279\u5f81\u7559\u5728\u672c\u673a\u3002"
 
     invoke-direct {p0, v0, v1}, Lcom/prismraw/camera/WorkspaceActivity;->article(Ljava/lang/String;Ljava/lang/String;)V
 
     const-string v0, "\u542f\u52a8\u66f4\u65b0"
 
-    const-string v1, "\u6bcf\u6b21\u8fdb\u5165\u524d\u53f0\u5411 GitHub Pages \u8bf7\u6c42 JCam 10.1 \u7248\u672c\u901a\u77e5\u3002\u652f\u6301\u4f5c\u8005\u94fe\u63a5\u4f1a\u5728\u4f60\u70b9\u9009\u540e\u6253\u5f00\u3002"
+    const-string v1, "\u6bcf\u6b21\u8fdb\u5165\u524d\u53f0\u5411 GitHub Pages \u8bf7\u6c42 JCam 11.3 \u7248\u672c\u901a\u77e5\u3002\u652f\u6301\u4f5c\u8005\u94fe\u63a5\u4f1a\u5728\u4f60\u70b9\u9009\u540e\u6253\u5f00\u3002"
 
     invoke-direct {p0, v0, v1}, Lcom/prismraw/camera/WorkspaceActivity;->article(Ljava/lang/String;Ljava/lang/String;)V
 
@@ -3340,7 +3340,7 @@
 
     invoke-direct {v7}, Ljava/lang/StringBuilder;-><init>()V
 
-    const-string v13, "JCam 10.1 / "
+    const-string v13, "JCam 11.3 / "
 
     invoke-virtual {v7, v13}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -4514,7 +4514,7 @@
 
     iget-object v0, p0, Lcom/prismraw/camera/WorkspaceActivity;->body:Landroid/widget/LinearLayout;
 
-    const-string v1, "\u9009\u62e9\u4e00\u5f20 Bayer DNG\uff0c\u5207\u6362\u751f\u52a8\u4e0e\u7ecf\u5178\uff0c\u8c03\u8282\u66f2\u7ebf\uff0c\u5bfc\u51fa TIFF\u3001JPEG \u6216 10 \u4f4d Linear DNG\u3002"
+    const-string v1, "\u9009\u62e9 DNG\u3001JPEG \u6216 WebP\uff0c\u4f7f\u7528\u5f95\u5361\u751f\u52a8\uff0c\u8c03\u8282\u66f2\u7ebf\uff0c\u5bfc\u51fa TIFF\u3001JPEG \u6216 10 \u4f4d Linear DNG\u3002"
 
     invoke-direct {p0, v0, v1}, Lcom/prismraw/camera/WorkspaceActivity;->paragraph(Landroid/widget/LinearLayout;Ljava/lang/String;)V
 
@@ -4600,9 +4600,9 @@
 
     invoke-direct {p0, v2, v0, v1, v3}, Lcom/prismraw/camera/WorkspaceActivity;->preference(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V
 
-    const-string v0, "JSR N7 \u8de8\u5e27\u4f30\u566a"
+    const-string v0, "JSR-Nano \u8de8\u5e27\u4f30\u566a"
 
-    const-string v1, "\u4ec5\u5728 JSR N7 \u751f\u6548"
+    const-string v1, "\u4ec5\u5728 JSR-Nano \u751f\u6548"
 
     const-string v2, "n7TemporalNoise"
 

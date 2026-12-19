@@ -161,7 +161,7 @@ final class DngGuard {
         try {
             android.media.ExifInterface out=new android.media.ExifInterface(jpeg.getPath());
             out.setAttribute("Orientation","1");
-            out.setAttribute("Software","JCam 10.1");
+            out.setAttribute("Software","JCam 11.3");
             try(android.os.ParcelFileDescriptor p=context.getContentResolver().openFileDescriptor(source,"r")){
                 if(p!=null) copyTags(out,new android.media.ExifInterface(p.getFileDescriptor()));
             }catch(Exception e){android.util.Log.w("JCam","Source EXIF unavailable",e);}

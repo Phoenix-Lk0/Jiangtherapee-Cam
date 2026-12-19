@@ -130,7 +130,7 @@ final class N7CaptureDiagnostics {
             int width = input.getInt(), height = input.getInt(), frames = input.getInt();
             if (width < 1 || height < 1 || frames < 0 || frames >= JsrSfBurst.SUPER_NIGHT_FRAME_COUNT
                     || 4L * width * height != input.remaining()) {
-                throw new IOException("无效的 N7 热力图");
+                throw new IOException("无效的 JSR-Nano 热力图");
             }
             int cells = width * height;
             int[] rejected = new int[cells], single = new int[cells];
@@ -150,12 +150,12 @@ final class N7CaptureDiagnostics {
                 uri = create(context, photoName + "_drop-map.png", "image/png", true);
                 try (OutputStream output = context.getContentResolver().openOutputStream(uri)) {
                     if (output == null || !heatmap.compress(Bitmap.CompressFormat.PNG, 100, output))
-                        throw new IOException("无法写入 N7 热力图");
+                        throw new IOException("无法写入 JSR-Nano 热力图");
                 }
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.Downloads.IS_PENDING, 0);
                 if (context.getContentResolver().update(uri, values, null, null) != 1)
-                    throw new IOException("无法发布 N7 热力图");
+                    throw new IOException("无法发布 JSR-Nano 热力图");
                 published = true;
             } finally {
                 heatmap.recycle();
@@ -242,7 +242,7 @@ final class N7CaptureDiagnostics {
 
     private static void append(Context context, Uri uri, String text) throws IOException {
         ParcelFileDescriptor file = context.getContentResolver().openFileDescriptor(uri, "wa");
-        if (file == null) throw new IOException("无法写入 N7 诊断报告");
+        if (file == null) throw new IOException("无法写入 JSR-Nano 诊断报告");
         try (ParcelFileDescriptor.AutoCloseOutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(file)) {
             out.write(text.getBytes(StandardCharsets.UTF_8));
             out.getFD().sync();

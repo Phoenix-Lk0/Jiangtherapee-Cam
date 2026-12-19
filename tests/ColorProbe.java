@@ -76,7 +76,7 @@ public final class ColorProbe {
         jpeg=icc;
         ExifInterface exif=new ExifInterface(jpeg.getPath());
         out("EXIF "+exif.getAttribute("Model")+" "+exif.getAttribute("Software")+" "+exif.getAttribute("Orientation"));
-        require(exif.getAttributeInt("Orientation",0)==1 && ("JCam 10.1 N7".equals(exif.getAttribute("Software")) || exif.getAttribute("Software").startsWith("JCam N7")),"EXIF");
+        require(exif.getAttributeInt("Orientation",0)==1 && ("JCam 11.3 JSR-Nano".equals(exif.getAttribute("Software")) || exif.getAttribute("Software").startsWith("JCam N7")),"EXIF");
         out("EXIF ISO "+exif.getAttribute("ISOSpeedRatings")+" exposure "+exif.getAttribute("ExposureTime")
             +" aperture "+exif.getAttribute("FNumber")+" focal "+exif.getAttribute("FocalLength"));
         require(exif.getAttributeInt("ISOSpeedRatings",0)==320 && exif.getAttributeDouble("ExposureTime",0)>0,"ISO + exposure");

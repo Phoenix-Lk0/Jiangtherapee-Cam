@@ -13,7 +13,7 @@ final class DevelopQueue {
  static final String PREF="capture-development";
  static final class Entry {
   final Uri source;final String mode,profile,name,result;final long created;final boolean pending;
-  Entry(JSONObject j){source=Uri.parse(j.optString("source"));mode=j.optString("mode");profile=j.optString("profile","vivid");name=j.optString("name","原始 DNG");result=j.optString("result");created=j.optLong("created");pending=j.optBoolean("pending",true);}
+  Entry(JSONObject j){source=Uri.parse(j.optString("source"));mode=j.optString("mode");profile="vivid";name=j.optString("name","原始 DNG");result=j.optString("result");created=j.optLong("created");pending=j.optBoolean("pending",true);}
   String title(){return "显影此照片";}
  }
  private static SharedPreferences prefs(Context c){return c.getSharedPreferences(PREF,0);}

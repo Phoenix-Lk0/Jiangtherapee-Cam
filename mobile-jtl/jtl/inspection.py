@@ -3,7 +3,12 @@ import numpy as np
 
 PALETTE=np.array([(66,218,193),(250,173,78),(176,139,252),(245,107,131)],np.float32)
 AQUA=PALETTE[0];GOLD=PALETTE[1];BLUE=np.array([89,164,255],np.float32)
+MODEL_MODES = frozenset(('regions','features','guide','routing','portrait'))
 MODES={
+    'base':('基础显影',[],'仅显示曝光、亮部映射与基础降噪后的底图。'),
+    'auto':('自动调色',[],'包含风格强度，尚未加入成片调节和颗粒。'),
+    'loss':('高光证据',[],'橙色表示有通道接近或达到削顶，限制自动新增颜色。'),
+    'clean':('颗粒前',[],'显示已应用手动调节的干净成片。'),
     'regions':('调色分区',['四色合看','分区 A · 青','分区 B · 金','分区 C · 紫','分区 D · 红'],'四种颜色随调色权重混合，不代表物体类别。拖动中线，对照右侧成片。'),
     'features':('特征回声',[f'第 {depth} 层' for depth in (3,6,9,12)],'点照片取样。越青，表示这一层的特征越像取样处；不表示同一种物体。'),
     'guide':('局部引导',[f'通道 {number:02d}' for number in range(1,14)],'蓝为负、金为正：语义分支怎样偏移查色位置，不代表压暗或提亮。'),
@@ -32,6 +37,16 @@ def echo(features,photo,anchor):
 
 def draw_layer(photo,cache,mode,index,anchor):
     _,preview,controls,source,fields=cache
+    if mode=='base':return source
+    if mode=='auto':return byte_image(fields['auto_codes']/np.float32(257))
+    if mode=='clean':return fields['clean']
+    if mode=='loss':
+        missing=photo.proxy_clipping
+        if missing is None:return source
+        a=missing.astype('f')[:,:,None]/255
+        return byte_image(source*(1-a)+GOLD*a)
+    if mode in MODEL_MODES and controls is None:
+        return source
     if mode=='routing':
         weight=fields[f'routing_{index}'][0];alpha=np.clip(weight/.20,0,1)[...,None]
         return byte_image(np.array([24,37,44])*(1-alpha)+AQUA*alpha)

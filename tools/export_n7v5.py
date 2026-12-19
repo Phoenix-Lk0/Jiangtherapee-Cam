@@ -6,7 +6,10 @@ import sys
 
 import flatbuffers
 import numpy as np
-import tflite as tf
+try:
+    from ai_edge_litert import schema_py_generated as tf
+except ImportError:
+    import tflite as tf
 import torch
 
 

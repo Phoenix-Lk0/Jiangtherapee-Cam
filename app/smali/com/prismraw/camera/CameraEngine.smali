@@ -174,6 +174,8 @@
 
 .field private ndkShutterTimestamp:J
 
+.field volatile night602:Z
+
 .field volatile nightAvailable:Z
 
 .field private observedExposure:J
@@ -2285,84 +2287,11 @@
 .end method
 
 .method private autoExposure()Lcom/prismraw/camera/AutoExposure;
-    .locals 13
+    .locals 1
 
-    .line 1367
-    iget-object v0, p0, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
+    const/4 v0, 0x0
 
-    sget-object v1, Landroid/hardware/camera2/CameraCharacteristics;->SENSOR_INFO_EXPOSURE_TIME_RANGE:Landroid/hardware/camera2/CameraCharacteristics$Key;
-
-    invoke-virtual {v0, v1}, Lcom/prismraw/camera/CameraEngine$Lens;->sensor(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;
-
-    move-result-object v0
-
-    check-cast v0, Landroid/util/Range;
-
-    .line 1368
-    iget-object v1, p0, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
-
-    sget-object v2, Landroid/hardware/camera2/CameraCharacteristics;->SENSOR_INFO_SENSITIVITY_RANGE:Landroid/hardware/camera2/CameraCharacteristics$Key;
-
-    invoke-virtual {v1, v2}, Lcom/prismraw/camera/CameraEngine$Lens;->sensor(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;
-
-    move-result-object v1
-
-    check-cast v1, Landroid/util/Range;
-
-    .line 1369
-    iget-wide v2, p0, Lcom/prismraw/camera/CameraEngine;->observedExposure:J
-
-    iget v4, p0, Lcom/prismraw/camera/CameraEngine;->observedIso:I
-
-    iget-object v5, p0, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
-
-    invoke-virtual {v5}, Lcom/prismraw/camera/CameraEngine$Lens;->autoShutterLimitNs()J
-
-    move-result-wide v5
-
-    .line 1370
-    invoke-virtual {v0}, Landroid/util/Range;->getLower()Ljava/lang/Comparable;
-
-    move-result-object v7
-
-    check-cast v7, Ljava/lang/Long;
-
-    invoke-virtual {v7}, Ljava/lang/Long;->longValue()J
-
-    move-result-wide v7
-
-    invoke-virtual {v0}, Landroid/util/Range;->getUpper()Ljava/lang/Comparable;
-
-    move-result-object v0
-
-    check-cast v0, Ljava/lang/Long;
-
-    invoke-virtual {v0}, Ljava/lang/Long;->longValue()J
-
-    move-result-wide v9
-
-    invoke-virtual {v1}, Landroid/util/Range;->getLower()Ljava/lang/Comparable;
-
-    move-result-object v0
-
-    check-cast v0, Ljava/lang/Integer;
-
-    invoke-virtual {v0}, Ljava/lang/Integer;->intValue()I
-
-    move-result v11
-
-    invoke-virtual {v1}, Landroid/util/Range;->getUpper()Ljava/lang/Comparable;
-
-    move-result-object v0
-
-    check-cast v0, Ljava/lang/Integer;
-
-    invoke-virtual {v0}, Ljava/lang/Integer;->intValue()I
-
-    move-result v12
-
-    .line 1369
-    invoke-static/range {v2 .. v12}, Lcom/prismraw/camera/AutoExposure;->fromMeter(JIJJJII)Lcom/prismraw/camera/AutoExposure;
+    invoke-direct {p0, v0}, Lcom/prismraw/camera/CameraEngine;->nanoAutoExposure(I)Lcom/prismraw/camera/AutoExposure;
 
     move-result-object v0
 
@@ -2659,7 +2588,7 @@
     :goto_0
     if-eqz v0, :cond_1
 
-    const-string v3, "N7 V5"
+    const-string v3, "JSR-Nano"
 
     goto :goto_1
 
@@ -4498,7 +4427,7 @@
     invoke-direct {p0}, Lcom/prismraw/camera/CameraEngine;->discardJsrSfBurst()V
 
     .line 2477
-    const-string v0, "N7 \u62cd\u6444\u5df2\u4e2d\u6b62"
+    const-string v0, "JSR \u62cd\u6444\u5df2\u4e2d\u6b62"
 
     invoke-direct {p0, v0}, Lcom/prismraw/camera/CameraEngine;->failN7Capture(Ljava/lang/String;)V
 
@@ -7745,7 +7674,7 @@
 
     .line 1929
     :cond_0
-    const-string p1, "N7 \u6d4b\u5149\u4e2d\u65ad\uff0c\u8bf7\u91cd\u8bd5"
+    const-string p1, "JSR \u6d4b\u5149\u4e2d\u65ad\uff0c\u8bf7\u91cd\u8bd5"
 
     invoke-direct {p0, p1}, Lcom/prismraw/camera/CameraEngine;->failN7Capture(Ljava/lang/String;)V
 
@@ -8912,6 +8841,100 @@
     return-object v1
 .end method
 
+.method private nanoAutoExposure(I)Lcom/prismraw/camera/AutoExposure;
+    .locals 13
+
+    .line 1367
+    iget-object v0, p0, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
+
+    sget-object v1, Landroid/hardware/camera2/CameraCharacteristics;->SENSOR_INFO_EXPOSURE_TIME_RANGE:Landroid/hardware/camera2/CameraCharacteristics$Key;
+
+    invoke-virtual {v0, v1}, Lcom/prismraw/camera/CameraEngine$Lens;->sensor(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;
+
+    move-result-object v0
+
+    check-cast v0, Landroid/util/Range;
+
+    .line 1368
+    iget-object v1, p0, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
+
+    sget-object v2, Landroid/hardware/camera2/CameraCharacteristics;->SENSOR_INFO_SENSITIVITY_RANGE:Landroid/hardware/camera2/CameraCharacteristics$Key;
+
+    invoke-virtual {v1, v2}, Lcom/prismraw/camera/CameraEngine$Lens;->sensor(Landroid/hardware/camera2/CameraCharacteristics$Key;)Ljava/lang/Object;
+
+    move-result-object v1
+
+    check-cast v1, Landroid/util/Range;
+
+    .line 1369
+    iget-wide v2, p0, Lcom/prismraw/camera/CameraEngine;->observedExposure:J
+
+    iget v4, p0, Lcom/prismraw/camera/CameraEngine;->observedIso:I
+
+    iget-object v5, p0, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
+
+    invoke-virtual {v5}, Lcom/prismraw/camera/CameraEngine$Lens;->autoShutterLimitNs()J
+
+    move-result-wide v5
+
+    if-eqz p1, :cond_0
+
+    iget-boolean v7, p0, Lcom/prismraw/camera/CameraEngine;->night602:Z
+
+    invoke-static {v5, v6, v7}, Lcom/prismraw/camera/NightNet;->limit(JZ)J
+
+    move-result-wide v5
+
+    .line 1370
+    :cond_0
+    invoke-virtual {v0}, Landroid/util/Range;->getLower()Ljava/lang/Comparable;
+
+    move-result-object v7
+
+    check-cast v7, Ljava/lang/Long;
+
+    invoke-virtual {v7}, Ljava/lang/Long;->longValue()J
+
+    move-result-wide v7
+
+    invoke-virtual {v0}, Landroid/util/Range;->getUpper()Ljava/lang/Comparable;
+
+    move-result-object v0
+
+    check-cast v0, Ljava/lang/Long;
+
+    invoke-virtual {v0}, Ljava/lang/Long;->longValue()J
+
+    move-result-wide v9
+
+    invoke-virtual {v1}, Landroid/util/Range;->getLower()Ljava/lang/Comparable;
+
+    move-result-object v0
+
+    check-cast v0, Ljava/lang/Integer;
+
+    invoke-virtual {v0}, Ljava/lang/Integer;->intValue()I
+
+    move-result v11
+
+    invoke-virtual {v1}, Landroid/util/Range;->getUpper()Ljava/lang/Comparable;
+
+    move-result-object v0
+
+    check-cast v0, Ljava/lang/Integer;
+
+    invoke-virtual {v0}, Ljava/lang/Integer;->intValue()I
+
+    move-result v12
+
+    .line 1369
+    invoke-static/range {v2 .. v12}, Lcom/prismraw/camera/AutoExposure;->fromMeter(JIJJJII)Lcom/prismraw/camera/AutoExposure;
+
+    move-result-object v0
+
+    return-object v0
+.end method
+
 .method private nextRoute()Lcom/prismraw/camera/CameraEngine$Lens;
     .locals 4
 
@@ -9057,6 +9080,26 @@
     const-string v0, "\u76f8\u673a\u6b63\u5728\u51c6\u5907\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5"
 
     return-object v0
+.end method
+
+.method private static nightMax(Lcom/prismraw/camera/CameraEngine$Lens;)J
+    .locals 4
+
+    invoke-virtual {p0}, Lcom/prismraw/camera/CameraEngine$Lens;->autoShutterLimitNs()J
+
+    move-result-wide v0
+
+    add-long/2addr v0, v0
+
+    invoke-virtual {p0}, Lcom/prismraw/camera/CameraEngine$Lens;->maxShutter()J
+
+    move-result-wide v2
+
+    invoke-static {v0, v1, v2, v3}, Ljava/lang/Math;->min(JJ)J
+
+    move-result-wide v0
+
+    return-wide v0
 .end method
 
 .method private observeFocusHold(Landroid/hardware/camera2/CaptureResult;Ljava/lang/Float;Ljava/lang/Integer;)V
@@ -9740,7 +9783,7 @@
     invoke-static {v2, p1, p2}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
     .line 370
-    const-string p1, "\u6253\u5f00\u5931\u8d25\uff1a\u8bf7\u5141\u8bb8 JCam 10.1 \u4f7f\u7528\u76f8\u673a"
+    const-string p1, "\u6253\u5f00\u5931\u8d25\uff1a\u8bf7\u5141\u8bb8 JCam 11.3 \u4f7f\u7528\u76f8\u673a"
 
     invoke-direct {p0, p1}, Lcom/prismraw/camera/CameraEngine;->stopOpening(Ljava/lang/String;)V
 
@@ -11023,7 +11066,7 @@
 
     if-eqz v4, :cond_4
 
-    const-string v4, "N7 \u8fde\u62cd\u9700\u8981\u9ed8\u8ba4 RAW \u8f93\u51fa\u3002"
+    const-string v4, "JSR \u8fde\u62cd\u9700\u8981\u9ed8\u8ba4 RAW \u8f93\u51fa\u3002"
 
     goto :goto_3
 
@@ -13016,7 +13059,7 @@
     :goto_0
     if-eqz v15, :cond_1
 
-    const-string v2, "N7 V5"
+    const-string v2, "JSR-Nano"
 
     goto :goto_1
 
@@ -13054,14 +13097,14 @@
     .line 1941
     const/4 v2, 0x0
 
-    if-eqz v15, :cond_3
+    if-eqz v15, :cond_4
 
     iget-boolean v3, v1, Lcom/prismraw/camera/CameraEngine;->manual:Z
 
-    if-nez v3, :cond_3
+    if-nez v3, :cond_4
 
     .line 1942
-    invoke-direct/range {p0 .. p0}, Lcom/prismraw/camera/CameraEngine;->autoExposure()Lcom/prismraw/camera/AutoExposure;
+    invoke-direct {v1, v0}, Lcom/prismraw/camera/CameraEngine;->nanoAutoExposure(I)Lcom/prismraw/camera/AutoExposure;
 
     move-result-object v3
 
@@ -13103,6 +13146,15 @@
 
     move-result-wide v8
 
+    iget-boolean v10, v1, Lcom/prismraw/camera/CameraEngine;->night602:Z
+
+    if-eqz v10, :cond_2
+
+    invoke-static {v4}, Lcom/prismraw/camera/CameraEngine;->nightMax(Lcom/prismraw/camera/CameraEngine$Lens;)J
+
+    move-result-wide v8
+
+    :cond_2
     invoke-virtual/range {v17 .. v17}, Landroid/util/Range;->getUpper()Ljava/lang/Comparable;
 
     move-result-object v4
@@ -13162,13 +13214,13 @@
 
     cmpl-double v6, v6, v8
 
-    if-lez v6, :cond_2
+    if-lez v6, :cond_3
 
     move-object v6, v4
 
     goto :goto_2
 
-    :cond_2
+    :cond_3
     move-object v6, v2
 
     .line 1949
@@ -13246,7 +13298,7 @@
     goto :goto_3
 
     .line 1953
-    :cond_3
+    :cond_4
     invoke-direct {v1, v11}, Lcom/prismraw/camera/CameraEngine;->applyStillExposure(Landroid/hardware/camera2/CaptureRequest$Builder;)J
 
     move-result-wide v7
@@ -13263,7 +13315,7 @@
 
     cmp-long v3, v3, v5
 
-    if-lez v3, :cond_4
+    if-lez v3, :cond_5
 
     .line 1956
     sget-object v3, Landroid/hardware/camera2/CaptureRequest;->SENSOR_FRAME_DURATION:Landroid/hardware/camera2/CaptureRequest$Key;
@@ -13281,14 +13333,14 @@
     invoke-direct {v1, v11, v3, v4}, Lcom/prismraw/camera/CameraEngine;->setIfAvailable(Landroid/hardware/camera2/CaptureRequest$Builder;Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;)V
 
     .line 1958
-    :cond_4
+    :cond_5
     iget-object v3, v1, Lcom/prismraw/camera/CameraEngine;->focusHold:Lcom/prismraw/camera/CameraEngine$FocusHold;
 
-    if-nez v3, :cond_5
+    if-nez v3, :cond_6
 
     iget-object v3, v1, Lcom/prismraw/camera/CameraEngine;->tapFocus:Lcom/prismraw/camera/CameraEngine$TapFocus;
 
-    if-nez v3, :cond_5
+    if-nez v3, :cond_6
 
     iget-object v3, v1, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
 
@@ -13300,7 +13352,7 @@
 
     cmpl-float v3, v3, v4
 
-    if-lez v3, :cond_5
+    if-lez v3, :cond_6
 
     .line 1959
     iget v3, v1, Lcom/prismraw/camera/CameraEngine;->observedFocus:F
@@ -13308,7 +13360,7 @@
     invoke-direct {v1, v11, v3}, Lcom/prismraw/camera/CameraEngine;->applyFixedFocus(Landroid/hardware/camera2/CaptureRequest$Builder;F)V
 
     .line 1961
-    :cond_5
+    :cond_6
     sget-object v3, Ljava/lang/Boolean;->TRUE:Ljava/lang/Boolean;
 
     iget-object v4, v1, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
@@ -13323,7 +13375,7 @@
 
     move-result v3
 
-    if-eqz v3, :cond_6
+    if-eqz v3, :cond_7
 
     .line 1962
     sget-object v3, Landroid/hardware/camera2/CaptureRequest;->CONTROL_AWB_LOCK:Landroid/hardware/camera2/CaptureRequest$Key;
@@ -13337,7 +13389,7 @@
     invoke-direct {v1, v11, v3, v5}, Lcom/prismraw/camera/CameraEngine;->setIfAvailable(Landroid/hardware/camera2/CaptureRequest$Builder;Landroid/hardware/camera2/CaptureRequest$Key;Ljava/lang/Object;)V
 
     .line 1964
-    :cond_6
+    :cond_7
     new-instance v14, Ljava/util/ArrayList;
 
     invoke-direct {v14, v0}, Ljava/util/ArrayList;-><init>(I)V
@@ -13346,7 +13398,7 @@
     const/4 v3, 0x0
 
     :goto_4
-    if-ge v3, v0, :cond_7
+    if-ge v3, v0, :cond_8
 
     .line 1966
     invoke-static {v3}, Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;
@@ -13368,8 +13420,8 @@
     goto :goto_4
 
     .line 1969
-    :cond_7
-    if-eqz v15, :cond_8
+    :cond_8
+    if-eqz v15, :cond_9
 
     iget-object v2, v1, Lcom/prismraw/camera/CameraEngine;->context:Landroid/content/Context;
 
@@ -13404,7 +13456,7 @@
     goto :goto_5
 
     .line 1970
-    :cond_8
+    :cond_9
     move-object/from16 v18, v2
 
     .line 1971
@@ -13453,11 +13505,11 @@
     iput-object v13, v14, Lcom/prismraw/camera/JsrSfBurst;->n7UntrimmedExposure:Lcom/prismraw/camera/AutoExposure;
 
     .line 1974
-    if-eqz v15, :cond_b
+    if-eqz v15, :cond_c
 
     iget-boolean v2, v1, Lcom/prismraw/camera/CameraEngine;->manual:Z
 
-    if-nez v2, :cond_b
+    if-nez v2, :cond_c
 
     .line 1975
     iget-object v2, v1, Lcom/prismraw/camera/CameraEngine;->lens:Lcom/prismraw/camera/CameraEngine$Lens;
@@ -13471,17 +13523,17 @@
     check-cast v2, Landroid/util/Rational;
 
     .line 1976
-    if-eqz v2, :cond_a
+    if-eqz v2, :cond_b
 
     invoke-virtual {v2}, Landroid/util/Rational;->isFinite()Z
 
     move-result v3
 
-    if-nez v3, :cond_9
+    if-nez v3, :cond_a
 
     goto :goto_6
 
-    :cond_9
+    :cond_a
     iget v3, v1, Lcom/prismraw/camera/CameraEngine;->ev:I
 
     int-to-double v3, v3
@@ -13494,7 +13546,7 @@
 
     goto :goto_7
 
-    :cond_a
+    :cond_b
     :goto_6
     const-wide/16 v3, 0x0
 
@@ -13506,7 +13558,7 @@
     iput-object v2, v14, Lcom/prismraw/camera/JsrSfBurst;->n7AutoEv:Ljava/lang/Double;
 
     .line 1978
-    :cond_b
+    :cond_c
     iput-object v14, v1, Lcom/prismraw/camera/CameraEngine;->sfBurst:Lcom/prismraw/camera/JsrSfBurst;
 
     .line 1979
@@ -13522,7 +13574,7 @@
     iput-wide v2, v14, Lcom/prismraw/camera/JsrSfBurst;->submittedAt:J
 
     .line 1981
-    if-eqz v15, :cond_c
+    if-eqz v15, :cond_d
 
     iget-object v2, v1, Lcom/prismraw/camera/CameraEngine;->n7Diagnostics:Lcom/prismraw/camera/N7CaptureDiagnostics;
 
@@ -13614,7 +13666,7 @@
 
     goto :goto_8
 
-    :cond_c
+    :cond_d
     move-wide/from16 v7, v24
 
     .line 1984
@@ -13669,7 +13721,6 @@
 
     invoke-virtual {v0, v2, v4, v5}, Landroid/os/Handler;->postDelayed(Ljava/lang/Runnable;J)Z
 
-    .line 2033
     new-instance v0, Ljava/lang/StringBuilder;
 
     invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
@@ -19694,7 +19745,7 @@
 
     if-eq v1, v2, :cond_0
 
-    const-string v1, "N7"
+    const-string v1, "JSR-Nano"
 
     goto :goto_0
 
@@ -20387,6 +20438,12 @@
     const/4 v12, 0x0
 
     :try_start_0
+    iget-object v2, v1, Lcom/prismraw/camera/CameraEngine;->context:Landroid/content/Context;
+
+    iget-boolean v0, v1, Lcom/prismraw/camera/CameraEngine;->night602:Z
+
+    iput-boolean v0, v9, Lcom/prismraw/camera/JsrSfBurst;->night602:Z
+
     const-string v0, "\u8bfb\u53d6\u8fde\u62cd\u5143\u6570\u636e\u4e0e\u68c0\u67e5\u66dd\u5149"
 
     invoke-virtual {v8, v0}, Lcom/prismraw/camera/N7CaptureDiagnostics;->stage(Ljava/lang/String;)V
@@ -20507,13 +20564,13 @@
 
     .line 2143
     :try_start_1
-    const-string v0, "N7 \u00b7 \u5b9e\u6d4b\u66dd\u5149\u4e0d\u4e00\u81f4"
+    const-string v0, "JSR \u00b7 \u5b9e\u6d4b\u66dd\u5149\u4e0d\u4e00\u81f4"
 
     move v14, v11
 
     move-object v2, v12
 
-    goto/16 :goto_4
+    goto/16 :goto_5
 
     .line 2145
     :cond_1
@@ -20591,9 +20648,20 @@
 
     array-length v0, v0
 
+    iget-boolean v2, v9, Lcom/prismraw/camera/JsrSfBurst;->night602:Z
+
+    if-eqz v2, :cond_3
+
+    invoke-static {v0}, Lcom/prismraw/camera/NightNet;->order(I)[I
+
+    move-result-object v4
+
+    goto/16 :goto_3
+
+    :cond_3
     const/16 v2, 0x64
 
-    if-ne v0, v2, :cond_5
+    if-ne v0, v2, :cond_6
 
     .line 2153
     iget-object v0, v9, Lcom/prismraw/camera/JsrSfBurst;->frames:[Lcom/prismraw/camera/JsrSfBurst$Frame;
@@ -20612,7 +20680,7 @@
     move v4, v11
 
     :goto_1
-    if-ge v4, v3, :cond_3
+    if-ge v4, v3, :cond_4
 
     add-int/lit8 v5, v4, 0x1
 
@@ -20623,11 +20691,11 @@
     goto :goto_1
 
     .line 2158
-    :cond_3
+    :cond_4
     add-int/lit8 v3, v3, 0x1
 
     :goto_2
-    if-ge v3, v0, :cond_4
+    if-ge v3, v0, :cond_5
 
     aput v3, v2, v3
 
@@ -20636,13 +20704,13 @@
     goto :goto_2
 
     .line 2159
-    :cond_4
+    :cond_5
     move-object v4, v2
 
     goto :goto_3
 
     .line 2160
-    :cond_5
+    :cond_6
     const-string v0, "\u5f00\u59cb\u6e05\u6670\u5ea6\u7b5b\u9009"
 
     invoke-virtual {v8, v0}, Lcom/prismraw/camera/N7CaptureDiagnostics;->stage(Ljava/lang/String;)V
@@ -20654,6 +20722,8 @@
 
     .line 2162
     iget-object v2, v0, Lcom/prismraw/camera/N7Sharpness$Selection;->indices:[I
+
+    invoke-static {v9, v0}, Lcom/prismraw/camera/NanoArchive;->ranked(Lcom/prismraw/camera/JsrSfBurst;Lcom/prismraw/camera/N7Sharpness$Selection;)V
 
     .line 2163
     new-instance v3, Ljava/lang/StringBuilder;
@@ -20788,10 +20858,22 @@
 
     move-object/from16 v5, p1
 
+    iget-boolean v0, v3, Lcom/prismraw/camera/JsrSfBurst;->night602:Z
+
+    if-eqz v0, :cond_7
+
+    invoke-static/range {v2 .. v7}, Lcom/prismraw/camera/NightJob;->merge(Landroid/content/Context;Lcom/prismraw/camera/JsrSfBurst;[ILcom/prismraw/camera/N7CaptureDiagnostics;Lcom/prismraw/camera/N7Job$Progress;Ljava/util/function/Consumer;)Lcom/prismraw/camera/RawStore$Saved;
+
+    move-result-object v0
+
+    goto :goto_4
+
+    :cond_7
     invoke-static/range {v2 .. v7}, Lcom/prismraw/camera/N7Job;->merge(Landroid/content/Context;Lcom/prismraw/camera/JsrSfBurst;[ILcom/prismraw/camera/N7CaptureDiagnostics;Lcom/prismraw/camera/N7Job$Progress;Ljava/util/function/Consumer;)Lcom/prismraw/camera/RawStore$Saved;
 
     move-result-object v0
 
+    :goto_4
     iget-object v2, v0, Lcom/prismraw/camera/RawStore$Saved;->uri:Landroid/net/Uri;
     :try_end_2
     .catch Ljava/lang/Exception; {:try_start_2 .. :try_end_2} :catch_1
@@ -20800,14 +20882,14 @@
 
     .line 2174
     :try_start_3
-    const-string v0, "N7 \u00b7 \u5408\u6210 DNG \u548c JPEG \u5df2\u4fdd\u5b58"
+    const-string v0, "JSR \u00b7 \u5408\u6210 DNG \u548c JPEG \u5df2\u4fdd\u5b58"
     :try_end_3
     .catch Ljava/lang/Exception; {:try_start_3 .. :try_end_3} :catch_0
     .catch Ljava/lang/OutOfMemoryError; {:try_start_3 .. :try_end_3} :catch_0
     .catchall {:try_start_3 .. :try_end_3} :catchall_0
 
     .line 2182
-    :goto_4
+    :goto_5
     invoke-virtual/range {p2 .. p2}, Lcom/prismraw/camera/JsrSfBurst;->close()V
 
     .line 2183
@@ -20821,31 +20903,31 @@
     .line 2185
     move-object v3, v0
 
-    goto :goto_7
+    goto :goto_8
 
     .line 2176
     :catch_0
     move-exception v0
 
-    goto :goto_6
+    goto :goto_7
 
     :catch_1
     move-exception v0
 
-    goto :goto_5
+    goto :goto_6
 
     :catch_2
     move-exception v0
 
     move v14, v11
 
-    goto :goto_5
+    goto :goto_6
 
     .line 2182
     :catchall_0
     move-exception v0
 
-    goto/16 :goto_d
+    goto/16 :goto_e
 
     .line 2176
     :catch_3
@@ -20855,11 +20937,11 @@
 
     move v14, v13
 
-    :goto_5
+    :goto_6
     move-object v2, v12
 
     .line 2177
-    :goto_6
+    :goto_7
     :try_start_4
     const-string v3, "N7 processing"
 
@@ -20884,15 +20966,15 @@
 
     move-result-object v4
 
-    if-eqz v3, :cond_6
+    if-eqz v3, :cond_8
 
     invoke-virtual {v3}, Ljava/lang/String;->isEmpty()Z
 
     move-result v5
 
-    if-eqz v5, :cond_7
+    if-eqz v5, :cond_9
 
-    :cond_6
+    :cond_8
     invoke-virtual {v0}, Ljava/lang/Object;->getClass()Ljava/lang/Class;
 
     move-result-object v3
@@ -20901,7 +20983,7 @@
 
     move-result-object v3
 
-    :cond_7
+    :cond_9
     invoke-virtual {v4, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v3
@@ -20927,7 +21009,7 @@
     move-object v12, v0
 
     .line 2187
-    :goto_7
+    :goto_8
     :try_start_5
     new-instance v0, Lorg/json/JSONObject;
 
@@ -20983,16 +21065,16 @@
 
     cmp-long v5, v5, v15
 
-    if-nez v5, :cond_8
+    if-nez v5, :cond_a
 
     sget-object v5, Lorg/json/JSONObject;->NULL:Ljava/lang/Object;
 
     move-object v15, v12
 
-    goto :goto_8
+    goto :goto_9
 
     .line 2192
-    :cond_8
+    :cond_a
     iget-wide v5, v9, Lcom/prismraw/camera/JsrSfBurst;->firstStartedAt:J
     :try_end_5
     .catch Ljava/lang/Exception; {:try_start_5 .. :try_end_5} :catch_5
@@ -21013,7 +21095,7 @@
     move-result-object v5
 
     .line 2191
-    :goto_8
+    :goto_9
     invoke-virtual {v0, v4, v5}, Lorg/json/JSONObject;->put(Ljava/lang/String;Ljava/lang/Object;)Lorg/json/JSONObject;
 
     move-result-object v0
@@ -21065,14 +21147,14 @@
     const-string v4, "shutterToDngSavedMs"
 
     .line 2195
-    if-nez v2, :cond_9
+    if-nez v2, :cond_b
 
     sget-object v5, Lorg/json/JSONObject;->NULL:Ljava/lang/Object;
 
-    goto :goto_9
+    goto :goto_a
 
     .line 2196
-    :cond_9
+    :cond_b
     invoke-static {}, Landroid/os/SystemClock;->elapsedRealtimeNanos()J
 
     move-result-wide v5
@@ -21090,7 +21172,7 @@
     move-result-object v5
 
     .line 2195
-    :goto_9
+    :goto_a
     invoke-virtual {v0, v4, v5}, Lorg/json/JSONObject;->put(Ljava/lang/String;Ljava/lang/Object;)Lorg/json/JSONObject;
 
     move-result-object v0
@@ -21139,30 +21221,36 @@
 
     const-string v5, "n7-capture.json"
 
+    invoke-static {v9, v0}, Lcom/prismraw/camera/NanoArchive;->captureInfo(Lcom/prismraw/camera/JsrSfBurst;Lorg/json/JSONObject;)V
+
     invoke-static {v4, v5, v0}, Lcom/prismraw/camera/RawStore;->audit(Landroid/content/Context;Ljava/lang/String;Lorg/json/JSONObject;)V
     :try_end_6
     .catch Ljava/lang/Exception; {:try_start_6 .. :try_end_6} :catch_4
 
     .line 2201
-    goto :goto_b
+    goto :goto_c
 
     :catch_4
     move-exception v0
 
-    goto :goto_a
+    goto :goto_b
 
     :catch_5
     move-exception v0
 
     move-object v15, v12
 
-    :goto_a
+    :goto_b
     const-string v4, "Capture metrics"
 
     invoke-static {v10, v4, v0}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)I
 
     .line 2202
-    :goto_b
+    :goto_c
+    invoke-static {v9, v3, v15, v2}, Lcom/prismraw/camera/NanoArchive;->done(Lcom/prismraw/camera/JsrSfBurst;Ljava/lang/String;Ljava/lang/Throwable;Ljava/lang/Object;)Ljava/lang/String;
+
+    move-result-object v3
+
     new-instance v0, Ljava/lang/StringBuilder;
 
     invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
@@ -21171,16 +21259,16 @@
 
     move-result-object v0
 
-    if-nez v2, :cond_a
+    if-nez v2, :cond_c
 
     const-string v4, "\uff0c\u672a\u751f\u6210\u5408\u6210\u56fe"
 
-    goto :goto_c
+    goto :goto_d
 
-    :cond_a
+    :cond_c
     const-string v4, ""
 
-    :goto_c
+    :goto_d
     invoke-virtual {v0, v4}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v0
@@ -21212,7 +21300,9 @@
     return-void
 
     .line 2182
-    :goto_d
+    :goto_e
+    invoke-static {v9, v0}, Lcom/prismraw/camera/NanoArchive;->abort(Lcom/prismraw/camera/JsrSfBurst;Ljava/lang/Throwable;)V
+
     invoke-virtual/range {p2 .. p2}, Lcom/prismraw/camera/JsrSfBurst;->close()V
 
     .line 2183

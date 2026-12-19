@@ -1,4 +1,4 @@
-"""Prepare the N7 render and run the Android Classic matcher."""
+"""Prepare the N7 render and run only the DIS matcher."""
 
 import ctypes
 import json
@@ -9,9 +9,14 @@ import sys
 from time import monotonic, sleep
 from types import SimpleNamespace
 
+# Release idle workers between frames.
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
 import numpy as np
 
-from run import align_frames, registration_module, registration_parameters, sensor_luts
+def sensor_luts(black, span):
+    ramp = np.arange(65536, dtype=np.int32)
+    return [np.clip(ramp - level, 0, length).astype(np.uint16) for level, length in zip(black, span)]
 
 
 SRGB_TO_REC2020 = np.array([
@@ -34,9 +39,16 @@ def sample_mesh(mesh, x, y):
 
 
 def write_alignment(job, accepted, positions):
-    with (job / "n7-classic.bin").open("wb") as out:
-        accepted.tofile(out)
-        positions.tofile(out)
+    # This filename is the fixed input ABI for Nano and the archive reader.
+    target = job / "n7-classic.bin"
+    tmp = job / "n7-dis.tmp"
+    try:
+        with tmp.open("wb") as out:
+            accepted.tofile(out)
+            positions.tofile(out)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def measure_noise(job, width, height, accepted, positions):
@@ -117,7 +129,7 @@ def prepare_render(job, spec):
     from dng import lens_shading_opcodes
 
     width, height = spec["width"], spec["height"]
-    opcodes = lens_shading_opcodes(job / "0.dng", (2*height, 2*width), None)
+    opcodes = lens_shading_opcodes(job / "0.dng", (height,width) if (job/"night.flag").exists() else (2*height, 2*width), None)
     if opcodes and struct.unpack_from(">I", opcodes)[0] != 4:
         print("N7_RENDER incomplete Bayer gain maps, using unity", flush=True)
         opcodes = b""
@@ -132,101 +144,135 @@ def prepare_render(job, spec):
                                        lensShadingMaps=4 if opcodes else 0)), flush=True)
 
 
-def motion_grids(aligned, width, height, frames):
-    accepted = np.zeros(frames, dtype=np.uint8)
-    native_x = np.arange((width + 15) // 16, dtype=np.float32) * 16 + 7.5
-    native_y = np.arange((height + 15) // 16, dtype=np.float32) * 16 + 7.5
-    positions = np.zeros((frames, native_y.size, native_x.size, 2), dtype="<f4")
-    pitch = aligned.grid_pitch_2x
-    origin = aligned.grid_origin_2x
-    x, y = (2*native_x - origin) / pitch, (2*native_y - origin) / pitch
-    for result in aligned.frames:
-        f = result.frame_idx
-        if result.rejected:
-            continue
-        if f:
-            positions[f, :, :, 0] = .5 * sample_mesh(result.mesh_src_x_2x, x, y) - native_x[None, :]
-            positions[f, :, :, 1] = .5 * sample_mesh(result.mesh_src_y_2x, x, y) - native_y[:, None]
-        accepted[f] = 1
-    if accepted[0] != 1 or not np.isfinite(positions).all():
-        raise ValueError("Invalid Classic reference or motion field")
-    return accepted, positions
+class Burst:
+    """Only read a frame after Java has closed its files and renamed its marker."""
+    def __init__(self, job):
+        self.job = job
+        self.request = job / "n7-classic.json"
+        self.deadline = monotonic() + 180
+        self.final = None
+        self.before_final = 0
+        self.wait = 0.
+        head = self.wait_for(job / "0.ready")
+        self.spec = head if head is not None else self.final
+        self.count = self.spec["count"] if head is not None else len(self.final["frames"])
+        self.received = [None] * self.count
+        self.received[0] = self.spec["frame"] if head is not None else self.final["frames"][0]
+
+    def wait_for(self, marker=None):
+        while self.final is None:
+            if self.request.is_file():
+                self.final = json.loads(self.request.read_text(encoding="utf-8"))
+            elif marker is not None and marker.is_file():
+                return json.loads(marker.read_text(encoding="utf-8"))
+            elif monotonic() > self.deadline:
+                raise TimeoutError("N7 decoded frames not published")
+            else:
+                sleep(.008)
+        return None
+
+    def metadata(self, index):
+        if self.received[index] is None:
+            t = monotonic()
+            info = self.wait_for(self.job / f"{index}.ready")
+            self.wait += monotonic() - t
+            self.received[index] = info["frame"] if info is not None else self.final["frames"][index]
+        black, span, wb = zip(*self.received[index])
+        return SimpleNamespace(cfa=tuple("RGB"[v] for v in self.spec["cfa"]),
+                               black=black, span=span, wb=wb)
+
+    def finish(self):
+        self.wait_for()
+        if (any(self.spec[k] != self.final[k] for k in ("width", "height", "iso", "cfa"))
+                or self.count != len(self.final["frames"])
+                or any(v is not None and v != self.final["frames"][i]
+                       for i, v in enumerate(self.received))):
+            raise ValueError("DIS inputs changed during decoding")
+        if (self.job / "0.dng").is_file():
+            prepare_render(self.job, self.final)
+        return self.final
+
+
+"""Inserted into n7_align.py in the signed runtime. Existing Burst and post-alignment processing stay intact."""
+def dis_grids(burst):
+    w,h=burst.spec['width'],burst.spec['height']
+    nt=min(6,os.cpu_count() or 4)
+    lib=ctypes.CDLL(str(Path(os.environ['JTL_LIB']) / 'libJCamDis.so'))
+    ptr,num,big=ctypes.c_void_p,ctypes.c_int,ctypes.c_longlong
+    size=lib.n7_dis_bytes
+    size.argtypes=[num,num,num]
+    size.restype=big
+    frame=lib.n7_dis_frame
+    frame.argtypes=[ptr,big,num,num,num,ptr,ptr,ptr,ptr]
+    frame.restype=num
+    length=size(w,h,nt)
+    if not length:
+        raise ValueError('unsupported DIS dimensions')
+    cache=np.empty(length,dtype='u1')
+    positions=np.zeros((burst.count,(h+15)//16,(w+15)//16,2),dtype='<f4')
+    u=np.arange(15360,dtype=np.float32)/15359
+    curve=np.rint(1024+np.minimum(u**(1/2.1),16*u)*15359).clip(0,16383).astype('<u2')
+    last=None
+    ms=[]
+    for i in range(burst.count):
+        meta=burst.metadata(i)
+        t=monotonic()
+        if burst.final is None and not burst.request.is_file():
+            burst.before_final+=1
+        key=meta.black+meta.span
+        if key!=last:
+            if len(meta.span)!=4 or not all(0<v<=65535 for v in meta.span):
+                raise ValueError('invalid DIS white point')
+            phase=np.empty((4,65536),dtype='<u2')
+            for k,lut in enumerate(sensor_luts(meta.black,meta.span)):
+                span=meta.span[k]
+                # Black-subtracted packed Bayer -> 14-bit guide domain. Keep
+                # shifts exact for native 10/12/14-bit, scale other sensors.
+                scale={959:16,3839:4,15359:1}.get(span,15359.0/span)
+                phase[k]=np.rint(lut.astype(np.float32)*scale).clip(0,15359)
+            last=key
+        raw=np.memmap(burst.job/f'{i}.u16',mode='r',dtype='<u2',shape=(h,w))
+        status=frame(cache.ctypes.data,length,w,h,nt,raw.ctypes.data,phase.ctypes.data,
+                     curve.ctypes.data,positions[i].ctypes.data if i else None)
+        del raw
+        if status!=0 or not np.isfinite(positions[i]).all():
+            raise ValueError('invalid DIS field at frame '+str(i))
+        ms.append(round((monotonic()-t)*1000,2))
+    return np.ones(burst.count,dtype='u1'),positions,dict(
+        backend='DIS ARM NEON',threads=nt,scratchBytes=length,
+        levels=[4,3,2],refMs=ms[0],auxMs=ms[1:],computeMs=round(sum(ms),2))
+
 
 
 def main(job):
-    start = monotonic()
-    request = job / "n7-classic.json"
-    while not request.is_file():
-        if monotonic() - start > 180:
-            raise TimeoutError("N7 decoded frames not published")
-        sleep(.012)
-    spec = json.loads(request.read_text(encoding="utf-8"))
-    start = monotonic()
-    w, h = spec["width"], spec["height"]
-    if (job / "0.dng").is_file():
-        prepare_render(job, spec)
-    if len(spec["frames"]) == 1:
-        write_alignment(job, np.ones(1, dtype=np.uint8),
-                        np.zeros((1, (h + 15) // 16, (w + 15) // 16, 2), dtype="<f4"))
-        print('N7_CLASSIC_NEON {"accepted":[1],"referenceOnly":true}', flush=True)
-        return
-    cfa = tuple("RGB"[v] for v in spec["cfa"])
-    metas = [SimpleNamespace(cfa=cfa, black=black, span=span, wb=wb)
-             for black, span, wb in (zip(*frame) for frame in spec["frames"])]
-    work_white = min(16383, min(metas[0].span))
-    frames = [np.memmap(job / f"{i}.u16", mode="r", dtype="<u2", shape=(h, w))
-              for i in range(len(metas))]
-    lookups = []
-    shared={}
-    for meta in metas:
-        key=tuple(meta.black)+tuple(meta.span)
-        if key in shared:
-            lookups.append(shared[key])
-            continue
-        luts = sensor_luts(meta.black, meta.span)
-        lookups.append(tuple(lut if span == work_white else
-                            np.rint(lut * (work_white / span)).astype(np.uint16)
-                            for lut, span in zip(luts, meta.span)))
-
-        shared[key]=lookups[-1]
-
-    lut_kernel = None
-    if w%2 == 0:
-        try:
-            library = ctypes.CDLL(str(Path(os.environ["JTL_LIB"]) / "libJCamN7Raw.so"))
-            kernel = library.n7_sensor_codes
-            ptr = ctypes.c_void_p
-            kernel.argtypes = [ptr, ptr, ctypes.c_int, ctypes.c_int, ptr, ptr, ptr, ptr]
-            kernel.restype = None
-            if all(v.dtype == np.uint16 and v.shape == (65536,) and v.flags.c_contiguous
-                   for tables in shared.values() for v in tables):
-                lut_kernel = kernel
-        except (AttributeError, OSError):
-            pass
-    print("N7_LUT native", lut_kernel is not None, flush=True)
-
-    def load_codes(i):
-        codes = np.empty((h, w), dtype=np.uint16)
-        if lut_kernel is not None:
-            lut_kernel(frames[i].ctypes.data, codes.ctypes.data, w, h,
-                       *(v.ctypes.data for v in lookups[i]))
-            return codes
-        for phase, lut in enumerate(lookups[i]):
-            y, x = divmod(phase, 2)
-            codes[y::2, x::2] = lut[frames[i][y::2, x::2]]
-        return codes
-
-    stage, native = registration_module(Path(os.environ["JTL_LIB"]))
-    parameters = registration_parameters(w, h, spec["iso"], work_white)
-    aligned, times, _, _, _ = align_frames(
-        stage, native, frames, metas, parameters, False, work_white, spec["iso"], load_codes=load_codes)
-    accepted, positions = motion_grids(aligned, w, h, len(frames))
-    write_alignment(job, accepted, positions)
-    print("N7_CLASSIC_NEON", json.dumps({
-        "accepted": accepted.tolist(), "registrationMs": round(1000 * (monotonic() - start), 2),
-        "validBlocks": [r.valid_block_count for r in aligned.frames],
-        "stagesSeconds": times,
-    }), flush=True)
+    try:
+        (job / "n7-classic.bin").unlink(missing_ok=True)
+        (job / "n7-dis.tmp").unlink(missing_ok=True)
+        burst = Burst(job)
+        start = monotonic()
+        spec = burst.spec
+        w, h = spec["width"], spec["height"]
+        if burst.count == 1:
+            burst.finish()
+            write_alignment(job, np.ones(1, dtype=np.uint8),
+                            np.zeros((1, (h + 15) // 16, (w + 15) // 16, 2), dtype="<f4"))
+            print('N7_REFERENCE {"accepted":[1],"referenceOnly":true}', flush=True)
+            return
+        if burst.count < 2:
+            raise ValueError("empty RAW burst")
+        accepted, positions, details = dis_grids(burst)
+        t = monotonic()
+        spec = burst.finish()
+        t2 = monotonic()
+        write_alignment(job, accepted, positions)
+        end = monotonic()
+        details.update(accepted=accepted.tolist(), registrationMs=round(1000*(end-start),2),
+                       finishMs=round(1000*(t2-t),2), writeMs=round(1000*(end-t2),2),
+                       planesStartedBeforeFinal=burst.before_final, frameWaitMs=round(1000*burst.wait,2))
+        print("N7_DIS_NEON", json.dumps(details), flush=True)
+    except Exception as exc:
+        print("N7_DIS_ERROR", type(exc).__name__, str(exc), flush=True)
+        raise
     if spec.get("measureNoise"):
         try:
             noise = measure_noise(job, w, h, accepted, positions)

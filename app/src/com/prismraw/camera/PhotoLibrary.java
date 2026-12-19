@@ -37,7 +37,7 @@ final class PhotoLibrary {
     static List<Photo> load(Context context){
         ArrayList<Photo> photos=new ArrayList<>();
         String[] columns={"_id","_display_name","_size","date_added","relative_path","mime_type"};
-        String q="is_pending=0 AND ((relative_path IN (?,?) AND mime_type=?) OR (relative_path IN (?,?) AND mime_type IN (?,?)) OR (relative_path IN (?,?) AND mime_type IN (?,?)))";
+        String q="is_pending=0 AND ((relative_path IN (?,?) AND mime_type=?) OR (relative_path IN (?,?) AND mime_type IN (?,?,'image/webp','image/png','image/heif','image/heic','image/avif')) OR (relative_path IN (?,?) AND mime_type IN (?,?)))";
         String[] args={"DCIM/JCam/","DCIM/PrismRAW/","image/x-adobe-dng","Pictures/JCam/","Pictures/PrismRAW/","image/jpeg","image/png",
                 "Pictures/JCam/ToLeica/","Pictures/PrismRAW/Leica/","image/x-adobe-dng","image/jpeg"};
         try(Cursor c=context.getContentResolver().query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,columns,q,args,"date_added DESC, _id DESC")){

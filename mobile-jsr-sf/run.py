@@ -314,9 +314,11 @@ def align_frames(stage, native, frames, metas, parameters, tca, work_white, iso,
     n = len(frames)
     h, w = frames[0].shape
     cv2.setNumThreads(2)
-    reg_metas = [SimpleNamespace(ob_rggb_14b=(0,)*4,
+    def registration_meta(m):
+        return SimpleNamespace(ob_rggb_14b=(0,)*4,
                   wb_rggb_q8=tuple(256 if color == 'G' else round(256*gain)
-                                   for color, gain in zip(m.cfa, m.wb))) for m in metas]
+                                   for color, gain in zip(m.cfa, m.wb)))
+    reg_metas = [registration_meta(m) for m in metas]
     times = dict(plane=0., coarse=0., blocks=0.)
     plane, coarse, match = stage.registration_plane, stage.global_costs, stage.match_blocks
     native_plane = native.jsr_registration_plane
@@ -345,6 +347,8 @@ def align_frames(stage, native, frames, metas, parameters, tca, work_white, iso,
 
     def encode_plane(i):
         codes = frames[i] if load_codes is None else load_codes(i)
+        if load_codes is not None:
+            reg_metas[i] = registration_meta(metas[i])
         dense = np.empty((h, w), np.int16)
         gains = np.asarray(reg_metas[i].wb_rggb_q8, dtype=np.int32)
         native_plane(codes.ctypes.data, h, w, gains.ctypes.data, vst.ctypes.data, dense.ctypes.data)

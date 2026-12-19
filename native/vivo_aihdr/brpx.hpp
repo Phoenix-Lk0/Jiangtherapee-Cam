@@ -27,6 +27,8 @@ class Brpx {
     int (*set_argument)(Handle,UInt,size_t,const void*) = library.symbol<decltype(set_argument)>("clSetKernelArg");
     int (*enqueue)(Handle,Handle,UInt,const size_t*,const size_t*,const size_t*,UInt,const Handle*,Handle*) = library.symbol<decltype(enqueue)>("clEnqueueNDRangeKernel");
     int (*flush_queue)(Handle) = library.symbol<decltype(flush_queue)>("clFlush");
+    int (*wait_events)(UInt,const Handle*) = library.symbol<decltype(wait_events)>("clWaitForEvents");
+    int (*release_event)(Handle) = library.symbol<decltype(release_event)>("clReleaseEvent");
     int (*copy_in)(Handle,Handle,UInt,size_t,size_t,const void*,UInt,const Handle*,Handle*) =
         library.symbol<decltype(copy_in)>("clEnqueueWriteBuffer");
     int (*copy_out)(Handle,Handle,UInt,size_t,size_t,void*,UInt,const Handle*,Handle*) = library.symbol<decltype(copy_out)>("clEnqueueReadBuffer");
@@ -172,6 +174,32 @@ public:
         auto data = map_buffer(queue, handle, 1, mapReadOnly, 0, bytes, 0, nullptr, nullptr, &status);
         return std::unique_ptr<const void, decltype(unmap)>(status ? nullptr : data, unmap);
     }
+    // The in-order queue can continue with the next RAW chunk while the
+    // inference thread waits for just the requested chunk's CPU view.
+    class PendingRead {
+        Brpx& cl;
+        Handle memory,ptr=nullptr,event=nullptr;
+    public:
+        PendingRead(Brpx& c,const Buffer& b,size_t bytes):cl(c),memory(b.get()){
+            int status=0;
+            ptr=cl.map_buffer(cl.queue,memory,0,1,0,bytes,0,nullptr,&event,&status);
+            if(status){ptr=nullptr;event=nullptr;}
+        }
+        PendingRead(const PendingRead&)=delete;
+        PendingRead& operator=(const PendingRead&)=delete;
+        const void* get(){
+            if(event){
+                int status=cl.wait_events(1,&event);
+                cl.release_event(event);event=nullptr;
+                if(status){ptr=nullptr;checked(status,"map FrameCheck input");}
+            }
+            return ptr;
+        }
+        ~PendingRead(){
+            if(event){if(cl.wait_events(1,&event))ptr=nullptr;cl.release_event(event);}
+            if(ptr)cl.unmap_buffer(cl.queue,memory,ptr,0,nullptr,nullptr);
+        }
+    };
 
     Buffer zeros(size_t bytes) {
         auto memory = buffer(bytes);

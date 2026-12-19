@@ -1,4 +1,7 @@
 import math
+import os
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 PROFILE = 'darktable-org/darktable@90d6c8c:data/noiseprofiles.json:Leica/M9:green'
@@ -19,7 +22,7 @@ def coefficients(iso):
     return tuple(float(np.interp(math.log2(iso), positions, channel)) for channel in ANCHORS[:, 1:].T)
 
 
-def strips(photo, iso, strength, seed):
+def strips(photo, iso, strength, seed, gpu=None):
     shot, floor = coefficients(iso)
     if not math.isfinite(strength) or not 0 <= strength <= 2:
         raise ValueError('颗粒强度范围为 0 到 2。')
@@ -27,19 +30,41 @@ def strips(photo, iso, strength, seed):
     rng = np.random.default_rng(seed)
     tail = rng.standard_normal((2, width+2), dtype=np.float32)
     tap = .16
-    for top in range(0, height, 64):
-        pixels = photo[top:top+64]
-        if strength == 0:
-            yield pixels
-            continue
-        raw = np.concatenate((tail, rng.standard_normal((len(pixels), width+2), dtype=np.float32)))
-        tail = raw[-2:].copy()
+    def apply(pixels,raw):
+        if gpu is not None:
+            return gpu.grain(pixels,raw,shot,floor,strength)
         horizontal = tap * (raw[:, :-2] + raw[:, 2:]) + raw[:, 1:-1]
         field = (tap * (horizontal[:-2] + horizontal[2:]) + horizontal[1:-1]) / (1 + 2*tap*tap)
         luma = (pixels @ np.array([.2126, .7152, .0722], np.float32)) / 65535
         linear = np.where(luma <= .04045, luma/12.92, ((luma+.055)/1.055)**2.4)
         slope = np.where(linear <= .0031308, 12.92, (1.055/2.4) * np.maximum(linear, .0031308)**(1/2.4-1))
         sigma = np.sqrt(shot * linear + floor) * slope * strength * 65535
-        headroom = np.minimum(pixels.min(axis=2), 65535-pixels.max(axis=2)).astype(np.float32)
+        a,b,c = pixels[...,0], pixels[...,1], pixels[...,2]
+        low = np.minimum(np.minimum(a,b),c)
+        high = np.maximum(np.maximum(a,b),c)
+        headroom = np.minimum(low, 65535-high).astype(np.float32)
         delta = np.rint(np.clip(sigma * field, -headroom, headroom)).astype(np.int32)
-        yield (pixels + delta[:, :, None]).astype(np.uint16)
+        return (pixels + delta[:, :, None]).astype(np.uint16)
+
+    # Generate the original RNG stream and border rows in order. Only the
+    # independent strip calculations run concurrently. Never queue the frame.
+    workers=min(6,max(1,(os.cpu_count() or 1)//3))
+    if gpu is not None or strength==0 or width*height<800000:
+        workers=1
+    jobs=deque()
+    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='jtl-grain') as pool:
+        for top in range(0,height,64):
+            pixels=photo[top:top+64]
+            if strength==0:
+                yield pixels
+                continue
+            raw=np.concatenate((tail,rng.standard_normal((len(pixels),width+2),dtype=np.float32)))
+            tail=raw[-2:].copy()
+            if workers==1:
+                yield apply(pixels,raw)
+            else:
+                jobs.append(pool.submit(apply,pixels,raw))
+                if len(jobs)>=workers:
+                    yield jobs.popleft().result()
+        while jobs:
+            yield jobs.popleft().result()

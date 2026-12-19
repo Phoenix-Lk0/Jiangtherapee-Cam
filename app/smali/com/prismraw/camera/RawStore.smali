@@ -2752,7 +2752,7 @@
     invoke-virtual {v3, v12}, Landroid/hardware/camera2/DngCreator;->setOrientation(I)Landroid/hardware/camera2/DngCreator;
 
     .line 133
-    const-string v5, "JCam 10.1: original Camera2 sensor capture; no app pixel processing"
+    const-string v5, "JCam 11.3: original Camera2 sensor capture; no app pixel processing"
 
     invoke-virtual {v3, v5}, Landroid/hardware/camera2/DngCreator;->setDescription(Ljava/lang/String;)Landroid/hardware/camera2/DngCreator;
     :try_end_6
@@ -4530,13 +4530,15 @@
 
     invoke-direct {p1}, Ljava/lang/StringBuilder;-><init>()V
 
-    const-string v1, "JCam 10.1: original Camera2 sensor capture for "
+    const-string v1, "JCam 11.3: original Camera2 sensor capture for "
 
     invoke-virtual {p1, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object p1
 
-    iget-boolean p0, p0, Lcom/prismraw/camera/JsrSfBurst;->n7:Z
+    iget-boolean v4, p0, Lcom/prismraw/camera/JsrSfBurst;->n7:Z
+
+    move p0, v4
 
     if-eqz p0, :cond_2
 
@@ -4567,10 +4569,20 @@
 
     invoke-direct {v2, p0, p1}, Landroid/util/Size;-><init>(II)V
 
+    if-eqz v4, :cond_3
+
+    invoke-static {v0}, Lcom/prismraw/camera/N7Job;->unpackFrame(Lcom/prismraw/camera/JsrSfBurst$Frame;)Ljava/nio/ByteBuffer;
+
+    move-result-object v3
+
+    goto :goto_2
+
+    :cond_3
     invoke-virtual {v0}, Lcom/prismraw/camera/JsrSfBurst$Frame;->unpacked()Ljava/nio/ByteBuffer;
 
     move-result-object v3
 
+    :goto_2
     const-wide/16 v4, 0x0
 
     move-object v0, v6
@@ -4596,14 +4608,14 @@
     :try_end_1
     .catchall {:try_start_1 .. :try_end_1} :catchall_1
 
-    goto :goto_2
+    goto :goto_3
 
     :catchall_1
     move-exception p1
 
     invoke-virtual {p0, p1}, Ljava/lang/Throwable;->addSuppressed(Ljava/lang/Throwable;)V
 
-    :goto_2
+    :goto_3
     throw p0
 .end method
 
@@ -4921,7 +4933,7 @@
     invoke-virtual {v7, v0}, Landroid/hardware/camera2/DngCreator;->setOrientation(I)Landroid/hardware/camera2/DngCreator;
 
     .line 386
-    const-string v0, "JCam 10.1 calibrated dual conversion gain linear Bayer RAW"
+    const-string v0, "JCam 11.3 calibrated dual conversion gain linear Bayer RAW"
 
     invoke-virtual {v7, v0}, Landroid/hardware/camera2/DngCreator;->setDescription(Ljava/lang/String;)Landroid/hardware/camera2/DngCreator;
 

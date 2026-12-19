@@ -97,7 +97,7 @@ def reference_metadata(reference, spec):
                 ((271, "make"), (272, "model"), (50708, "unique_camera_model"))
                 if (value := color["identity"].get(key))}
     if 50708 not in identity:
-        identity[50708] = field(2, color["identity"].get("model") or "JCam N7 camera")
+        identity[50708] = field(2, color["identity"].get("model") or "JCam JSR-Nano camera")
     with tifffile.TiffFile(reference) as f:
         main = f.pages[0].tags
         exif_tag = main.get(34665)
@@ -158,6 +158,7 @@ def lens_metadata(job):
 def finish(dest, reference, preview, spec, lens_data=b"", streamed=None):
     w, h = spec["width"], spec["height"]
     start, black, scale, white = (spec[key] for key in ("offset", "black", "scale", "white"))
+    description = "JCam 11.3 Night 601750" if spec.get("night") else "JCam 11.3 Nano"
     eo_raw = start + w * h * 6
     jpeg_size = preview.stat().st_size
     if dest.stat().st_size != eo_raw:
@@ -208,11 +209,11 @@ def finish(dest, reference, preview, spec, lens_data=b"", streamed=None):
             output.seek(0)
             write_header(output, w, h, pw, ph, start, black, white, orientation, identity, exif_fields,
                          baseline, subsampling, preview_start, jpeg_size, rows, offsets, lengths,
-                         lens_data, private_offset)
+                         lens_data, private_offset, description)
         with tifffile.TiffFile(packed) as saved:
             main = saved.pages[0]
             raw = main.pages[0]
-            if (main.shape != (ph, pw, 3) or main.databytecounts != (jpeg_size,) or main.compression != 7
+            if (main.tags[270].value != description or main.shape != (ph, pw, 3) or main.databytecounts != (jpeg_size,) or main.compression != 7
                     or raw.shape != (h, w, 3) or raw.bitspersample != 16 or raw.photometric != 34892
                     or raw.compression != 7 or raw.dataoffsets != tuple(offsets)
                     or raw.databytecounts != tuple(lengths) or raw.tags[50717].value != (white,) * 3
@@ -225,12 +226,12 @@ def finish(dest, reference, preview, spec, lens_data=b"", streamed=None):
 
 
 def write_header(output, w, h, pw, ph, start, black, white, orientation, identity, exif_fields,
-                 baseline, subsampling, preview_start, jpeg_size, rows, offsets, lengths, lens_data, private_offset):
+                 baseline, subsampling, preview_start, jpeg_size, rows, offsets, lengths, lens_data, private_offset, description):
     main = image_fields(pw, ph, 8, 6, 7, ph, (preview_start,), (jpeg_size,))
     main.update(identity)
     main.update({
         # Tag 305 is the codec marker used by mobile and desktop readers.
-        270: field(2, "JCam 10.1 N7"),
+        270: field(2, description),
         254: field(4, 1), 274: field(3, orientation), 305: field(2, "JCam N7 V5"),
         330: field(4, 0), 34665: field(4, 0),
         530: field(3, ((1, 1), (2, 1), (2, 2))[subsampling]), 531: field(3, 1),

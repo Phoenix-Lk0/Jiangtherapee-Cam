@@ -33,6 +33,7 @@ class RawStore {
     static native ByteBuffer unpackPacked(ByteBuffer src, int width, int height, int stride, int bits) throws IOException;
 }
 class JsrSfBurst {
+    NanoArchive nanoArchive;
     static final int SUPER_NIGHT_FRAME_COUNT = 100;
     static class Frame { int width, height; }
     Frame[] frames;
@@ -58,4 +59,49 @@ class RawRenderPipeline implements RenderPipeline {
     public native boolean isAvailable();
     public native void renderPreview(Uri source, EditRecipe recipe, Callback callback);
     public native void exportJpeg(Uri source, EditRecipe recipe, Callback callback);
+}
+
+class ColorActivity extends android.app.Activity {
+    org.json.JSONObject grade;
+    android.widget.LinearLayout panel;
+    boolean exporting,opened;
+    android.widget.TextView export,exportHint;
+    void say(String value){}
+    String number(String key,int x){return "";}
+    int dp(int x){return x;}
+    void preview(boolean exact){}
+}
+class JtlWorker {
+    static native boolean isJpeg(String mime,String name);
+    static native void prepare(Context context);
+    static native File install(Context context) throws Exception;
+    android.content.Context app;
+    volatile boolean closed;
+    volatile java.io.File job;
+    volatile Process process;
+    java.io.BufferedWriter writer;
+    boolean ready,busy;
+    org.json.JSONObject waiting;
+    String inFlight;
+    static org.json.JSONObject json(Object... args){return null;}
+    void emit(org.json.JSONObject e,android.graphics.Bitmap b,android.graphics.Bitmap c){}
+    android.graphics.Bitmap decode(org.json.JSONObject e,String key){return null;}
+    android.net.Uri publish(org.json.JSONObject e){return null;}
+    void advance(){}
+}
+
+class FilterLibraryActivity extends Activity {}
+class N7Job {
+    interface Progress { void update(int done, int total); }
+}
+class NanoArchive {
+    native void initial(float[] noise);
+    native void processed(JSONObject metrics);
+    native void collect(File job, float[] profile, JSONObject measurements);
+    native File input(int index, File target, boolean first) throws IOException;
+}
+
+class JCamSeed {
+    static native File select(Context context, String token);
+    static native void rejectNight();
 }

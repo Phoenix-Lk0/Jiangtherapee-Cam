@@ -25,6 +25,7 @@ class Grade:
     temperature:int=0
     tint:int=0
     vignette:int=0
+    strength:int=100
 
 DEFAULT=Grade()
 fp=ctypes.POINTER(ctypes.c_float);up=ctypes.POINTER(ctypes.c_uint16)

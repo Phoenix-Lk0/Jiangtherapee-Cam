@@ -8,6 +8,14 @@ import numpy as np
 import darkroom
 import texture
 
+def rgb_min(a):
+    return np.minimum(np.minimum(a[...,0],a[...,1]),a[...,2])
+
+
+def rgb_max(a):
+    return np.maximum(np.maximum(a[...,0],a[...,1]),a[...,2])
+
+
 Y = np.array([.2126, .7152, .0722], 'f')
 
 
@@ -63,7 +71,7 @@ class Scene:
         """The original JTL input contract scales all channels by S(max)/max."""
         if not self.bend:
             return np.clip(self.rgb,0,1)
-        peak = self.rgb.max(axis=-1,keepdims=True)
+        peak = rgb_max(self.rgb)[...,None]
         if np.max(peak) <= np.float32(1-self.bend):
             return self.rgb
         factor = np.divide(self.shoulder(peak),peak,out=np.ones_like(peak),where=peak>0)
@@ -81,10 +89,10 @@ class Scene:
             return np.clip(self.rgb,0,1), None
         width = np.float32(self.bend)
         knee = np.float32(1-self.bend)
-        hi = self.rgb.max(axis=-1)
+        hi = rgb_max(self.rgb)
         if np.max(hi) <= knee:
             return self.rgb, None
-        lo = self.rgb.min(axis=-1)
+        lo = rgb_min(self.rgb)
         # Stable divided difference of S. Across the knee it is a weighted
         # mean of the linear and compressed spans. Above it the product also
         # gives the derivative at hi == lo, without dividing by chroma.
@@ -186,4 +194,3 @@ def manual(look, g, monochrome=False):
         amount = (1+g.vibrance/100*(1-np.ptp(out,axis=2,keepdims=True)))*(1+g.saturation/100)
         out = gamut(y,(out-y)*amount)
     return out
-

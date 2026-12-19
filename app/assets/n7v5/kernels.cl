@@ -172,7 +172,6 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw, __global co
                                           __global const float *expected,
                                           __global float *inputs,
                                           __global float *out_available,
-                                          __global float *out_censored,
                                           __global const N7V5FrameParameters *frames,
                                           N7V5FrameInputsParams p,
                                           uint2 gid) {
@@ -297,7 +296,7 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw, __global co
             int tap_dx[4] = {0, 1, 0, 1};
             int tap_dy[4] = {0, 0, 1, 1};
 
-            float mass = 0.0f, total = 0.0f, clipped = 0.0f, propagated = 0.0f;
+            float mass = 0.0f, total = 0.0f, propagated = 0.0f;
             float afp = n7v5_f4(frames[f].alpha, ph);
             float bfp = n7v5_f4(frames[f].beta, ph);
             uint exp_phase = (f - p.range.x + p.range.z) * 4u + ph;
@@ -316,9 +315,6 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw, __global co
                 float v = valid ? raw[raw_idx] : 0.0f;
                 mass += share;
                 total += share * v;
-                if (k == 1 || k == 2) {
-                    clipped += share;
-                }
                 int e_ix = clamp(c_ix - scx0, 0, sc_w - 1);
                 int e_iy = clamp(c_iy - scy0, 0, sc_h - 1);
                 float exp_v = expected[exp_plane_base + (uint)(e_iy) * (uint)(sc_w) + (uint)(e_ix)];
@@ -329,13 +325,11 @@ static inline void n7v5_frame_inputs_impl(__global const float *raw, __global co
             float denom = max(mass, 1e-6f);
             float value = total / denom;
             float seen = mass;
-            float cens_p = clipped / denom;
             float source_var = propagated / (denom * denom);
 
             if (in_query) {
                 uint obs_idx = ((f * 4u + ph) * q_ph + qly) * q_pw + qlx;
                 out_available[obs_idx] = seen;
-                out_censored[obs_idx] = cens_p;
             }
 
             if (f >= 1) {
@@ -427,16 +421,17 @@ __kernel void n7v5_frame_inputs_f32(__global const float *raw, __global const uc
                                   __global const float *expected,
                                   __global float *inputs,
                                   __global float *out_available,
-                                  __global float *out_censored,
                                   __global const N7V5FrameParameters *frames,
                                   N7V5FrameInputsParams p) {
     uint2 gid = (uint2)(get_global_id(0), get_global_id(1));
     n7v5_frame_inputs_impl(raw, kinds, raw0, kinds0, flow, reliability, expected,
-                          inputs, out_available, out_censored, frames, p, gid);
+                          inputs, out_available, frames, p, gid);
 }
 
 // -----------------------------------------------------------------------------
-// Stage 3a: 2x Lattice Unfold (with V4/V5 uncensored-priority upper-censor decay)
+// Stage 3a: 2x Lattice Unfold. Under the 8.6 n7v5_kind policy only 0 and 3
+// reach this stage. The upper/lower clipping sums are identically zero.
+// Keep the same 16 taps, sample ordering, invalid mask and FP32 moments.
 // -----------------------------------------------------------------------------
 typedef struct {
     uint4 image;    // (W, H, F, flags: bit0=frame_check, bit1=offset)
@@ -673,7 +668,6 @@ __kernel void n7v5_unfold(__global const float *raw, __global const uchar *kinds
                         __global float *out_S,
                         __global float *out_MX,
                         __global float *out_MY,
-                        __global float *out_C,
                         __global float *accumulated,
                         N7V5UnfoldParams p) {
     uint2 gid = (uint2)(get_global_id(0), get_global_id(1));
@@ -707,19 +701,12 @@ __kernel void n7v5_unfold(__global const float *raw, __global const uchar *kinds
 
     const uint first = p.map_org.z, end = p.map_org.w;
     const uint pos = gid.y * out_w + gid.x;
-    __global float *state = accumulated + (end < F || first != 0u ? 30u * pos : 0u);
-    float3 uncensored = (float3)(0.0f), clipping = (float3)(0.0f);
+    __global float *state = accumulated + (end < F || first != 0u ? 12u * pos : 0u);
     float3 W0 = (float3)(0.0f), S0 = (float3)(0.0f);
     float3 X0 = (float3)(0.0f), Y0 = (float3)(0.0f);
-    float3 W1 = (float3)(0.0f), S1 = (float3)(0.0f);
-    float3 X1 = (float3)(0.0f), Y1 = (float3)(0.0f);
     if (first != 0u) {
-        uncensored = vload3(0, state);
-        clipping = vload3(1, state);
-        W0 = vload3(2, state); S0 = vload3(3, state);
-        X0 = vload3(4, state); Y0 = vload3(5, state);
-        W1 = vload3(6, state); S1 = vload3(7, state);
-        X1 = vload3(8, state); Y1 = vload3(9, state);
+        W0 = vload3(0, state); S0 = vload3(1, state);
+        X0 = vload3(2, state); Y0 = vload3(3, state);
     }
 
     float4 m = precision[((gid.y + 1u) / 2u) * (p.query.z + 1u) + (gid.x + 1u) / 2u];
@@ -769,53 +756,27 @@ __kernel void n7v5_unfold(__global const float *raw, __global const uchar *kinds
             const float4 mass = weights * trust;
             const float4 signal = mass * select((float4)(0.f), values, valid);
             const float4 mx = mass * (ox * 2.f), my = mass * (oy * 2.f);
-            const int4 upper = flags_i == 1;
             const float3 even = (float3)(c0 == 0u, c0 == 1u, c0 == 2u);
             const float3 odd = (float3)(c1 == 0u, c1 == 1u, c1 == 2u);
-            const float4 live = select((float4)(0.f), mass, flags_i == 0);
-            const float4 clipped = select((float4)(0.f), mass, upper | (flags_i == 2));
-            uncensored += n7v5_pair_colors(live, even, odd);
-            clipping += n7v5_pair_colors(clipped, even, odd);
-            const int4 regular = f == 0u ? (int4)(-1) : ~upper;
-            W0 += n7v5_pair_colors(select((float4)(0.f), mass, regular), even, odd);
-            S0 += n7v5_pair_colors(select((float4)(0.f), signal, regular), even, odd);
-            X0 += n7v5_pair_colors(select((float4)(0.f), mx, regular), even, odd);
-            Y0 += n7v5_pair_colors(select((float4)(0.f), my, regular), even, odd);
-            if (f >= 1u) {
-                const float4 wu = select((float4)(0.f), mass, upper);
-                const float4 su = select((float4)(0.f), signal, upper);
-                const float4 xu = select((float4)(0.f), mx, upper);
-                const float4 yu = select((float4)(0.f), my, upper);
-                W1 += n7v5_pair_colors(wu, even, odd);
-                S1 += n7v5_pair_colors(su, even, odd);
-                X1 += n7v5_pair_colors(xu, even, odd);
-                Y1 += n7v5_pair_colors(yu, even, odd);
-            }
+            W0 += n7v5_pair_colors(mass, even, odd);
+            S0 += n7v5_pair_colors(signal, even, odd);
+            X0 += n7v5_pair_colors(mx, even, odd);
+            Y0 += n7v5_pair_colors(my, even, odd);
         }
     }
 
     if (end < F) {
-        vstore3(uncensored, 0, state);
-        vstore3(clipping, 1, state);
-        vstore3(W0, 2, state); vstore3(S0, 3, state);
-        vstore3(X0, 4, state); vstore3(Y0, 5, state);
-        vstore3(W1, 6, state); vstore3(S1, 7, state);
-        vstore3(X1, 8, state); vstore3(Y1, 9, state);
+        vstore3(W0, 0, state); vstore3(S0, 1, state);
+        vstore3(X0, 2, state); vstore3(Y0, 3, state);
         return;
     }
-    const float3 decay = select((float3)(1.0f), exp(-4.0f * uncensored),
-                                uncensored > (float3)(0.25f));
-    const float3 acc_W = W0 + W1 * decay, acc_S = S0 + S1 * decay;
-    const float3 acc_MX = X0 + X1 * decay, acc_MY = Y0 + Y1 * decay;
-
     uint plane_stride = out_h * out_w;
     for (uint c = 0; c < 3; ++c) {
         uint idx = c * plane_stride + pos;
-        out_W[idx]  = n7v5_f3(acc_W, c);
-        out_S[idx]  = n7v5_f3(acc_S, c);
-        out_MX[idx] = n7v5_f3(acc_MX, c);
-        out_MY[idx] = n7v5_f3(acc_MY, c);
-        out_C[idx]  = n7v5_f3(clipping, c);
+        out_W[idx]  = n7v5_f3(W0, c);
+        out_S[idx]  = n7v5_f3(S0, c);
+        out_MX[idx] = n7v5_f3(X0, c);
+        out_MY[idx] = n7v5_f3(Y0, c);
     }
 }
 
@@ -1047,7 +1008,6 @@ static inline void n7v5_norm_statistics_impl(__global const float *physical,
                                              __global const float *S_buf,
                                              __global const float *MX_buf,
                                              __global const float *MY_buf,
-                                             __global const float *C_buf,
                                              __global const float *base_buf,
                                              __global const float *amp_buf,
                                              __global float *out_stats,
@@ -1099,7 +1059,6 @@ static inline void n7v5_norm_statistics_impl(__global const float *physical,
         float s = S_buf[idx];
         float mx = MX_buf[idx];
         float my = MY_buf[idx];
-        float cc = C_buf[idx];
         float denom = w + N7V5_WEIGHT_SMOOTHING;
 
         float f[6];
@@ -1108,7 +1067,7 @@ static inline void n7v5_norm_statistics_impl(__global const float *physical,
         f[2] = n7v5_log1p(w) / N7V5_LN2;
         f[3] = mx / denom;
         f[4] = my / denom;
-        f[5] = cc / denom;
+        f[5] = 0.0f; // n7v5_kind never emits clipped codes
 
         for (uint k = 0; k < 6; ++k) {
             float v = f[k];
@@ -1123,13 +1082,12 @@ __kernel void n7v5_norm_statistics_f32(__global const float *physical,
                                      __global const float *S_buf,
                                      __global const float *MX_buf,
                                      __global const float *MY_buf,
-                                     __global const float *C_buf,
                                      __global const float *base_buf,
                                      __global const float *amp_buf,
                                      __global float *out_stats,
                                      N7V5NormParams p) {
     uint2 gid = (uint2)(get_global_id(0), get_global_id(1));
-    n7v5_norm_statistics_impl(physical, W_buf, S_buf, MX_buf, MY_buf, C_buf,
+    n7v5_norm_statistics_impl(physical, W_buf, S_buf, MX_buf, MY_buf,
                                             base_buf, amp_buf, out_stats, p, gid);
 }
 
@@ -1137,7 +1095,6 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
                                             __global const uchar *kinds,
                                             __global const float *reliability,
                                             __global const float *available,  // [F, 4, ph, pw]
-                                            __global const float *censored,   // [F, 4, ph, pw]
                                             __global const float *confidence, // [F-1, map_fh, map_fw]
                                             __global const float *physical,   // [3, 4*ph, 4*pw]
                                             __global const float *base_buf,   // [3, ph, pw]
@@ -1178,9 +1135,7 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
         aux[k] = (rk <= 2) ? ((raw[r_idx] - n7v5_f3(base_rgb, col)) / amp) : 0.0f;
     }
 
-    // 4:8 canonical censored fraction & 8:11 support
-    float avail_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float cens_num[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    // 4:8 are zero under n7v5_kind. Compute support for 8:11.
     float3 support = (float3)(0.0f);
 
     uint fcx = p.query.z + cx;
@@ -1196,8 +1151,6 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
             uint oidx = (f * 4u + ph_idx) * cell_plane + pos;
             float a = available[oidx];
             ap[ph_idx] = a;
-            avail_sum[ph_idx] += a;
-            cens_num[ph_idx] += censored[oidx] * a;
         }
         float3 avail_col = (float3)(
             ap[p.order.x],
@@ -1213,22 +1166,10 @@ static inline void n7v5_norm_auxiliary_impl(__global const float *raw,
         rel_sum += p.map_dims.w ? 1.0f : clamp(reliability[(f * sh + gcy) * sw + gcx], 0.0f, 1.0f);
     }
 
-    float cens_phase[4];
-    for (uint ph_idx = 0; ph_idx < 4; ++ph_idx) {
-        cens_phase[ph_idx] = cens_num[ph_idx] / max(avail_sum[ph_idx], 1e-6f);
-    }
-    for (uint k = 0; k < 4; ++k) {
-        aux[4 + k] = cens_phase[n7v5_u4(p.order, k)];
-    }
-
-    float3 cens_col = (float3)(
-        cens_phase[p.order.x],
-        0.5f * (cens_phase[p.order.y] + cens_phase[p.order.z]),
-        cens_phase[p.order.w]
-    );
+    for (uint k = 4; k < 8; ++k) aux[k] = 0.0f;
     if (gid.x < pw && gid.y < ph) {
         for (uint c = 0; c < 3; ++c) {
-            out_uncensored[c * cell_plane + pos] = (n7v5_f3(cens_col, c) < 0.05f && n7v5_f3(support, c) > 0.5f) ? 1 : 0;
+            out_uncensored[c * cell_plane + pos] = (n7v5_f3(support, c) > 0.5f) ? 1 : 0;
         }
     }
 
@@ -1300,7 +1241,6 @@ __kernel void n7v5_norm_auxiliary_f32(__global const float *raw,
                                     __global const uchar *kinds,
                                     __global const float *reliability,
                                     __global const float *available,
-                                    __global const float *censored,
                                     __global const float *confidence,
                                     __global const float *physical,
                                     __global const float *base_buf,
@@ -1310,7 +1250,7 @@ __kernel void n7v5_norm_auxiliary_f32(__global const float *raw,
                                     __global uchar *out_uncensored,
                                     N7V5NormParams p) {
     uint2 gid = (uint2)(get_global_id(0), get_global_id(1));
-    n7v5_norm_auxiliary_impl(raw, kinds, reliability, available, censored, confidence,
+    n7v5_norm_auxiliary_impl(raw, kinds, reliability, available, confidence,
                                            physical, base_buf, amp_buf, sigma_buf,
                                            out_aux, out_uncensored, p, gid);
 }

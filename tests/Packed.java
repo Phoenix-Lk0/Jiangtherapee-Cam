@@ -184,7 +184,7 @@ public class Packed {
   }
   long jpeg=ms();int rc=pack.waitFor();long end=ms();
   for(String log:new String[]{"alignment.log","pack.log"})for(String line:Files.readAllLines(new File(dir,log).toPath()))System.out.println(line);
-  File cache=new File(cacheHome,"n7v5-nezha-312-241-197000");out("CONTEXTS "+(cache.isDirectory()?cache.listFiles().length:0));
+  File cache=new File(cacheHome,"n7v5-nezha-312-241-frame-f258c11f33a3");out("CONTEXTS "+(cache.isDirectory()?cache.listFiles().length:0));
   JSONObject j=new JSONObject().put("mode",a[1]).put("frames",n).put("backend",backend.invoke(model)).put("decode",decoded-begin).put("pre",nat-decoded).put("native",fused-nat).put("preview",preview-fused).put("jpeg",jpeg-preview).put("wait",end-jpeg).put("wall",end-begin).put("packStatus",rc);
   for(int i=0;i<vals.length;i++)j.put(i<stages.length?stages[i]:"extra"+i,vals[i]);
   out("RESULT "+j); out("NOISE "+Arrays.toString(Arrays.copyOf(noise,8)));

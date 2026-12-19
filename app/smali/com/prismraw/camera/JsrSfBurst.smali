@@ -50,6 +50,10 @@
 
 .field n7UntrimmedExposure:Lcom/prismraw/camera/AutoExposure;
 
+.field nanoArchive:Lcom/prismraw/camera/NanoArchive;
+
+.field volatile night602:Z
+
 .field final orientation:I
 
 .field received:I
@@ -371,23 +375,7 @@
     :cond_1
     new-instance p0, Ljava/io/IOException;
 
-    new-instance p1, Ljava/lang/StringBuilder;
-
-    invoke-direct {p1}, Ljava/lang/StringBuilder;-><init>()V
-
-    invoke-virtual {p1, p4}, Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;
-
-    move-result-object p1
-
-    const-string p2, " \u5e27 RAW \u6682\u5b58\u7a7a\u95f4\u4e0d\u8db3"
-
-    invoke-virtual {p1, p2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
-
-    move-result-object p1
-
-    invoke-virtual {p1}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
-
-    move-result-object p1
+    const-string p1, "RAW \u6682\u5b58\u7a7a\u95f4\u4e0d\u8db3"
 
     invoke-direct {p0, p1}, Ljava/io/IOException;-><init>(Ljava/lang/String;)V
 
@@ -450,7 +438,7 @@
 
     move-result-object p0
 
-    const-string p1, "\uff0cN7 \u8fde\u62cd\u9700\u8981 RAW10 \u6216 RAW_SENSOR\u3002"
+    const-string p1, "\uff0cJSR-Nano \u8fde\u62cd\u9700\u8981 RAW10 \u6216 RAW_SENSOR\u3002"
 
     invoke-virtual {p0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -618,7 +606,7 @@
 
     move-result-object p0
 
-    const-string p1, " \u65e0\u6cd5\u7528\u4e8e N7 \u8fde\u62cd\u3002"
+    const-string p1, " \u65e0\u6cd5\u7528\u4e8e JSR-Nano \u8fde\u62cd\u3002"
 
     invoke-virtual {p0, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 

@@ -1,24 +1,27 @@
 {
-  "versionCode": 70,
-  "versionName": "10.1",
-  "referenceSha256": "58d1e692847346679e529399ce42a377b8ae120b830592f30319d7bfaa5436ad",
+  "versionCode": 83,
+  "versionName": "11.3",
+  "referenceSha256": "21af2d0e9b127c621ba55b81931ef544138d707f6920ed68c7877998fbe797cc",
   "platform": "Windows, JDK 17, Android API 35, NDK r29, Apktool 2.11.1",
-  "javaSourcesCompiled": 79,
-  "smaliFilesAssembled": 307,
-  "classesDexSha256": "ef5fb6174f847ebe37cd31bfb376e1f777eaf6c39122c59f682d2911a0aee2c6",
-  "entriesVerified": 293,
+  "javaSourcesCompiled": 81,
+  "smaliFilesAssembled": 370,
+  "classesDexSha256": "91eb60748d89d1e365327a75730b2b9986e6ee747ab9dc4381e739ee77e84f84",
+  "entriesVerified": 297,
   "nativeLibrariesRebuiltAndMatched": {
-    "lib/arm64-v8a/libJCamN7.so": "c6376f38f9061ad8420958b1db9a0668ff354aab1e9310f9ef45d71559a34f67",
-    "lib/arm64-v8a/libJCamN7Raw.so": "91b55e5b2fe46f5aee8d22c67910a47e7675a868e4fd468cab1d2b249d345bdd",
-    "lib/arm64-v8a/libJCamN7Worker.so": "712b78fc613e9d9f6b06d987a5ed1b2c9023f531c2b435959e707dfefe8c06a2",
+    "lib/arm64-v8a/libJCamN7.so": "a301c09259f04d68b14542ce22edfeb18bcf0e4c46fe7601880977ad1dcddf04",
+    "lib/arm64-v8a/libJCamN7Raw.so": "1a4164f19906467342df0e65f0a5172e441b6ece53e37535f4a5f16ef48e81dc",
+    "lib/arm64-v8a/libJCamN7Worker.so": "d63fd3cc5086e2538543cca5129af07e0cbf362e8007bfb1c093c23467037f48",
     "lib/arm64-v8a/libjtlrange.so": "701489fdc9357e9cb727d2a33af3d5d030f3fc70599e79d5555c0a5f67188cc3",
     "lib/arm64-v8a/libjtlfast.so": "36c0cfa6f5525d79aeb4cea09a118009c9dda0b43319c621eb726578b3452679",
-    "lib/arm64-v8a/libjtlcms.so": "17d8513bbd41ca67b92e30db5fa075ec821dd6026f01301eaa3bb7d5412dad2b"
+    "lib/arm64-v8a/libjtlcms.so": "17d8513bbd41ca67b92e30db5fa075ec821dd6026f01301eaa3bb7d5412dad2b",
+    "lib/arm64-v8a/libJCamDis.so": "2e1d81c15dec6a9830a82f677c2d5a468927e4a703823dbc8ee74e8414751ff0",
+    "lib/arm64-v8a/libJCamNight.so": "7c1675aa7a6f7ef457da6081e5bdd873b10d0a1f8b65f4327fdfef1a62d6983f",
+    "lib/arm64-v8a/libjtledge.so": "eeab45ba61ecc7d58a3333ebdc26d16fddae6aa198ff8ffa2d389a4e13a295d5"
   },
   "runtimeScriptArchives": {
     "assets/jsr-sf-runtime.zip": 22,
-    "assets/jtl-runtime.zip": 44,
-    "assets/m9-runtime.zip": 29
+    "assets/jtl-runtime.zip": 54,
+    "assets/m9-runtime.zip": 27
   },
   "entryCheck": "Uncompressed contents, including members inside runtime ZIPs",
   "zipalign16k": true,

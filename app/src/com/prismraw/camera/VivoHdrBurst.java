@@ -320,7 +320,7 @@ final class VivoHdrBurst implements AutoCloseable {
         Frame frame = frames[index];
         try (DngCreator dng = new DngCreator(characteristics, results[index])) {
             dng.setOrientation(orientation);
-            dng.setDescription("JCam 10.1 original Camera2 HDR bracket");
+            dng.setDescription("JCam 11.3 original Camera2 HDR bracket");
             DngGuard.writeByteBuffer(dng,output, new Size(frame.width, frame.height), frame.unpacked(), 0);
         }
     }

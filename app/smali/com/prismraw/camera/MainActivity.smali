@@ -26,7 +26,7 @@
 
 .field private static final N7:I = 0xa
 
-.field private static final N7_LABEL:Ljava/lang/String; = "JSR N7"
+.field private static final N7_LABEL:Ljava/lang/String; = "Nano"
 
 .field private static final N7_PLATFORM_NOTICE_SHOWN:Ljava/lang/String; = "n7PlatformNoticeShown"
 
@@ -46,7 +46,7 @@
 
 .field private static final SUPER_NIGHT:I = 0xb
 
-.field private static final SUPER_NIGHT_LABEL:Ljava/lang/String; = "\u8d85\u7ea7\u591c\u666f"
+.field private static final SUPER_NIGHT_LABEL:Ljava/lang/String; = "Night"
 
 .field private static final SUPER_RAW:I = 0x9
 
@@ -632,58 +632,6 @@
     return-void
 .end method
 
-.method private addN7NightNotice(Landroid/widget/LinearLayout;)V
-    .locals 6
-
-    const-string v0, "\u4e0d\u5efa\u8bae\u9ad8iso\u591c\u62cd\n\u591c\u62cd\u7b49\u540e\u9762\u65b0\u6a21\u5f0f\n\u4e3b\u6444\u591c\u62cd\u4e00\u822c\u53ef\u4ee5"
-
-    const/16 v1, 0xd
-
-    const v2, -0xc0b11
-
-    invoke-direct {p0, v0, v1, v2}, Lcom/prismraw/camera/MainActivity;->text(Ljava/lang/String;II)Landroid/widget/TextView;
-
-    move-result-object v0
-
-    const/high16 v1, 0x41400000    # 12.0f
-
-    const/high16 v2, 0x40800000    # 4.0f
-
-    const/high16 v3, 0x41200000    # 10.0f
-
-    const/high16 v4, 0x40c00000    # 6.0f
-
-    invoke-direct {p0, v1}, Lcom/prismraw/camera/MainActivity;->dp(F)I
-
-    move-result v1
-
-    invoke-direct {p0, v2}, Lcom/prismraw/camera/MainActivity;->dp(F)I
-
-    move-result v2
-
-    invoke-direct {p0, v3}, Lcom/prismraw/camera/MainActivity;->dp(F)I
-
-    move-result v3
-
-    invoke-direct {p0, v4}, Lcom/prismraw/camera/MainActivity;->dp(F)I
-
-    move-result v4
-
-    invoke-virtual {v0, v1, v2, v3, v4}, Landroid/widget/TextView;->setPadding(IIII)V
-
-    new-instance v5, Landroid/widget/LinearLayout$LayoutParams;
-
-    const/4 v1, -0x1
-
-    const/4 v2, -0x2
-
-    invoke-direct {v5, v1, v2}, Landroid/widget/LinearLayout$LayoutParams;-><init>(II)V
-
-    invoke-virtual {p1, v0, v5}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
-
-    return-void
-.end method
-
 .method private static addProfileOutput(Ljava/util/List;Lcom/prismraw/camera/CameraEngine$Lens;Ljava/lang/String;Ljava/lang/String;)V
     .locals 2
     .annotation system Ldalvik/annotation/Signature;
@@ -825,6 +773,10 @@
 
     .line 112
     if-eqz p0, :cond_0
+
+    const/16 p1, 0xb
+
+    if-eq p0, p1, :cond_0
 
     const/16 p1, 0xa
 
@@ -1355,7 +1307,7 @@
     invoke-virtual {v5, v7, v8}, Landroid/widget/LinearLayout;->addView(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V
 
     .line 129
-    const-string v7, "JCam 10.1"
+    const-string v7, "JCam 11.3"
 
     const v8, -0x595c62
 
@@ -2232,7 +2184,7 @@
 
     invoke-direct {v5, v0}, Lcom/prismraw/camera/MainActivity$$ExternalSyntheticLambda26;-><init>(Lcom/prismraw/camera/MainActivity;)V
 
-    const-string v6, "N7"
+    const-string v6, "Nano"
 
     invoke-direct {v0, v6, v5}, Lcom/prismraw/camera/MainActivity;->button(Ljava/lang/String;Landroid/view/View$OnClickListener;)Landroid/widget/Button;
 
@@ -2749,7 +2701,7 @@
 
     if-ne p0, v0, :cond_0
 
-    const-string p0, "JSR N7"
+    const-string p0, "Nano"
 
     return-object p0
 
@@ -2759,7 +2711,7 @@
 
     if-ne p0, v0, :cond_1
 
-    const-string p0, "\u8d85\u7ea7\u591c\u666f"
+    const-string p0, "Night"
 
     return-object p0
 
@@ -3210,7 +3162,7 @@
     .line 987
     if-ne p1, v2, :cond_3
 
-    const-string p1, "JSR N7 \u6b63\u5728\u8fde\u62cd\uff0c\u7ed3\u675f\u540e\u53ef\u5207\u6362\u591c\u666f"
+    const-string p1, "JSR \u6b63\u5728\u8fde\u62cd\uff0c\u7ed3\u675f\u540e\u53ef\u5207\u6362\u591c\u666f"
 
     invoke-direct {p0, p1}, Lcom/prismraw/camera/MainActivity;->showNightNotice(Ljava/lang/String;)V
 
@@ -3285,13 +3237,19 @@
     :cond_8
     iget v2, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
 
-    const/16 v3, 0xa
-
     const/4 v4, 0x0
 
-    if-eq v2, v3, :cond_9
+    invoke-static {v2}, Lcom/prismraw/camera/MainActivity;->usesN7(I)Z
 
-    if-ne p1, v3, :cond_9
+    move-result v3
+
+    if-nez v3, :cond_9
+
+    invoke-static {p1}, Lcom/prismraw/camera/MainActivity;->usesN7(I)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_9
 
     move v2, v1
 
@@ -4297,7 +4255,7 @@
     if-eqz v0, :cond_0
 
     .line 581
-    const-string v0, "\u8bf7\u5728\u7cfb\u7edf\u8bbe\u7f6e\u4e2d\u5141\u8bb8 JCam 10.1 \u4f7f\u7528\u76f8\u673a\u3002"
+    const-string v0, "\u8bf7\u5728\u7cfb\u7edf\u8bbe\u7f6e\u4e2d\u5141\u8bb8 JCam 11.3 \u4f7f\u7528\u76f8\u673a\u3002"
 
     return-object v0
 
@@ -4307,7 +4265,7 @@
 
     if-nez v0, :cond_1
 
-    const-string v0, "\u5f53\u524d\u5b89\u88c5\u5305\u7f3a\u5c11 N7 \u91cd\u5efa\u7ec4\u4ef6\u3002"
+    const-string v0, "\u5f53\u524d\u5b89\u88c5\u5305\u7f3a\u5c11 JSR \u91cd\u5efa\u7ec4\u4ef6\u3002"
 
     return-object v0
 
@@ -4319,7 +4277,7 @@
 
     if-ne v0, v1, :cond_2
 
-    const-string v0, "\u4e0a\u4e00\u7ec4 N7 \u6b63\u5728\u8fde\u62cd\uff0c\u8bf7\u7b49\u62cd\u6444\u5b8c\u6210\u3002"
+    const-string v0, "\u4e0a\u4e00\u7ec4 JSR \u6b63\u5728\u8fde\u62cd\uff0c\u8bf7\u7b49\u62cd\u6444\u5b8c\u6210\u3002"
 
     return-object v0
 
@@ -4374,7 +4332,7 @@
 
     invoke-direct {v0}, Ljava/lang/StringBuilder;-><init>()V
 
-    const-string v1, "JSR N7 \u7684\u90e8\u5206\u6216\u5168\u90e8\u7f51\u7edc\u5df2\u6539\u7528 CPU \u63a8\u7406\uff0c\u5408\u6210\u53ef\u80fd\u9700\u8981\u6570\u5206\u949f\u3002\n\n"
+    const-string v1, "JSR \u7684\u90e8\u5206\u6216\u5168\u90e8\u7f51\u7edc\u5df2\u6539\u7528 CPU \u63a8\u7406\uff0c\u5408\u6210\u53ef\u80fd\u9700\u8981\u6570\u5206\u949f\u3002\n\n"
 
     invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -4408,23 +4366,14 @@
 .end method
 
 .method private n7FrameCount()I
-    .locals 2
+    .locals 1
 
-    .line 945
     iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
 
-    const/16 v1, 0xb
+    invoke-static {v0}, Lcom/prismraw/camera/MainActivity;->nanoCount(I)I
 
-    if-ne v0, v1, :cond_0
+    move-result v0
 
-    const/16 v0, 0x64
-
-    goto :goto_0
-
-    :cond_0
-    const/16 v0, 0x14
-
-    :goto_0
     return v0
 .end method
 
@@ -4436,7 +4385,7 @@
 
     if-nez v0, :cond_0
 
-    const-string v0, "\u5f53\u524d\u5b89\u88c5\u5305\u7f3a\u5c11 N7 \u91cd\u5efa\u7ec4\u4ef6\u3002"
+    const-string v0, "\u5f53\u524d\u5b89\u88c5\u5305\u7f3a\u5c11 JSR \u91cd\u5efa\u7ec4\u4ef6\u3002"
 
     return-object v0
 
@@ -4457,6 +4406,23 @@
 
     :goto_0
     return-object v0
+.end method
+
+.method private static nanoCount(I)I
+    .locals 1
+
+    const/16 v0, 0xb
+
+    if-ne p0, v0, :cond_0
+
+    const/16 v0, 0x14
+
+    return v0
+
+    :cond_0
+    const/16 v0, 0x14
+
+    return v0
 .end method
 
 .method private nightCameraReady()Z
@@ -4727,7 +4693,20 @@
 .method private prewarmN7()V
     .locals 1
 
+    iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
+
+    invoke-static {v0}, Lcom/prismraw/camera/NightNet;->isNight(I)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_0
+
+    nop
+
+    return-void
+
     .line 614
+    :cond_0
     new-instance v0, Lcom/prismraw/camera/MainActivity$$ExternalSyntheticLambda19;
 
     invoke-direct {v0, p0}, Lcom/prismraw/camera/MainActivity$$ExternalSyntheticLambda19;-><init>(Lcom/prismraw/camera/MainActivity;)V
@@ -4980,12 +4959,14 @@
 
     if-ne v8, v9, :cond_5
 
-    const-string v8, "\u8d85\u7ea7\u591c\u666f"
+    const-string v8, "Night"
 
     goto :goto_4
 
     :cond_5
-    const-string v8, "N7"
+    invoke-static {v8}, Lcom/prismraw/camera/MainActivity;->captureModeLabel(I)Ljava/lang/String;
+
+    move-result-object v8
 
     .line 691
     :goto_4
@@ -5145,7 +5126,6 @@
     :goto_9
     invoke-virtual {v1, v3}, Landroid/graphics/drawable/ClipDrawable;->setLevel(I)Z
 
-    .line 698
     new-instance v1, Ljava/lang/StringBuilder;
 
     invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
@@ -6349,15 +6329,22 @@
 
     .line 109
     :goto_0
+    const/16 v1, 0xc
+
+    if-ne v0, v1, :cond_1
+
+    const/16 v0, 0xa
+
+    :cond_1
     invoke-static {v0, p1, p2}, Lcom/prismraw/camera/MainActivity;->availableMode(IZZ)Z
 
     move-result p0
 
-    if-eqz p0, :cond_1
+    if-eqz p0, :cond_2
 
     goto :goto_1
 
-    :cond_1
+    :cond_2
     const/4 v0, 0x0
 
     :goto_1
@@ -6631,15 +6618,13 @@
     nop
 
     .line 841
-    const/16 v7, 0x9
-
-    const/16 v8, 0xb
+    const/16 v7, 0xb
 
     const/16 v9, 0xa
 
     const/4 v10, 0x7
 
-    filled-new-array {v4, v9, v7, v8, v10}, [I
+    filled-new-array {v4, v9, v7}, [I
 
     move-result-object v7
 
@@ -6649,7 +6634,7 @@
     :goto_2
     const/high16 v11, 0x42400000    # 48.0f
 
-    const/4 v13, 0x5
+    array-length v13, v7
 
     if-ge v8, v13, :cond_a
 
@@ -6829,7 +6814,9 @@
 
     if-eqz v5, :cond_9
 
-    invoke-direct {v0, v1}, Lcom/prismraw/camera/MainActivity;->addN7NightNotice(Landroid/widget/LinearLayout;)V
+    const/16 v5, 0xa
+
+    if-ne v13, v5, :cond_9
 
     if-eqz v14, :cond_9
 
@@ -7086,7 +7073,7 @@
     invoke-direct {v1, p0}, Landroid/app/AlertDialog$Builder;-><init>(Landroid/content/Context;)V
 
     .line 648
-    const-string v2, "JSR N7 \u5df2\u5207\u6362\u5230 CPU"
+    const-string v2, "JSR \u5df2\u5207\u6362\u5230 CPU"
 
     invoke-virtual {v1, v2}, Landroid/app/AlertDialog$Builder;->setTitle(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;
 
@@ -7174,7 +7161,6 @@
 .method private showN7PlatformNotice()V
     .locals 5
 
-    .line 1027
     const-string v0, "preferences"
 
     const/4 v1, 0x0
@@ -7201,14 +7187,14 @@
     invoke-direct {v1, p0}, Landroid/app/AlertDialog$Builder;-><init>(Landroid/content/Context;)V
 
     .line 1030
-    const-string v3, "JSR N7"
+    const-string v3, "Nano"
 
     invoke-virtual {v1, v3}, Landroid/app/AlertDialog$Builder;->setTitle(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;
 
     move-result-object v1
 
     .line 1031
-    const-string v3, "\u5982\u679c\u8d85\u8fc715s\u5408\u6210\u8bf4\u660e\u5c1a\u4e0d\u652f\u6301\u4f60\u7684\u624b\u673a\u5e73\u53f0\u7b97\u5b50\uff0c\u8bf7\u8054\u7cfb\u59dc\u5c27\u8015 18526239392"
+    const-string v3, "\u5408\u6210\u671f\u95f4\u8bf7\u4fdd\u6301\u5e94\u7528\u8fd0\u884c\u3002\u5982\u9047\u5f02\u5e38\u8bf7\u8054\u7cfb\u59dc\u5c27\u8015 18526239392"
 
     invoke-virtual {v1, v3}, Landroid/app/AlertDialog$Builder;->setMessage(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;
 
@@ -7311,7 +7297,7 @@
     goto :goto_0
 
     :cond_1
-    const-string p1, "JSR N7"
+    const-string p1, "Nano"
 
     :goto_0
     invoke-virtual {v1, p1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
@@ -7946,24 +7932,35 @@
 .method private shutterPressed(Landroid/view/View;)V
     .locals 6
 
+    iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
+
+    invoke-static {p0, v0}, Lcom/prismraw/camera/FirstRun;->hold(Landroid/app/Activity;I)Z
+
+    move-result v0
+
+    if-eqz v0, :cond_0
+
+    return-void
+
     .line 751
+    :cond_0
     iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
 
     const/4 v1, 0x7
 
-    if-ne v0, v1, :cond_1
+    if-ne v0, v1, :cond_2
 
     .line 752
     invoke-direct {p0}, Lcom/prismraw/camera/MainActivity;->nightCameraReady()Z
 
     move-result v0
 
-    if-nez v0, :cond_0
+    if-nez v0, :cond_1
 
     return-void
 
     .line 753
-    :cond_0
+    :cond_1
     invoke-direct {p0, p1}, Lcom/prismraw/camera/MainActivity;->shutterFeedback(Landroid/view/View;)V
 
     .line 754
@@ -7979,44 +7976,44 @@
     return-void
 
     .line 757
-    :cond_1
+    :cond_2
     iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
 
     invoke-static {v0}, Lcom/prismraw/camera/MainActivity;->usesN7(I)Z
 
     move-result v0
 
-    if-eqz v0, :cond_4
+    if-eqz v0, :cond_5
 
     .line 758
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->n7State:Lcom/prismraw/camera/MainActivity$N7State;
 
     sget-object v1, Lcom/prismraw/camera/MainActivity$N7State;->PROCESSING:Lcom/prismraw/camera/MainActivity$N7State;
 
-    if-ne v0, v1, :cond_3
+    if-ne v0, v1, :cond_4
 
     .line 759
     iget-boolean v0, p0, Lcom/prismraw/camera/MainActivity;->cameraReady:Z
 
-    if-eqz v0, :cond_2
+    if-eqz v0, :cond_3
 
     const/4 v0, 0x0
 
     goto :goto_0
 
-    :cond_2
+    :cond_3
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->cameraUnavailableMessage:Ljava/lang/String;
 
     goto :goto_0
 
-    :cond_3
+    :cond_4
     invoke-direct {p0}, Lcom/prismraw/camera/MainActivity;->n7ControlProblem()Ljava/lang/String;
 
     move-result-object v0
 
     .line 760
     :goto_0
-    if-eqz v0, :cond_4
+    if-eqz v0, :cond_5
 
     .line 761
     iget p1, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
@@ -8027,25 +8024,25 @@
     return-void
 
     .line 765
-    :cond_4
+    :cond_5
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->engine:Lcom/prismraw/camera/CameraEngine;
 
-    if-eqz v0, :cond_a
+    if-eqz v0, :cond_c
 
     iget-boolean v0, p0, Lcom/prismraw/camera/MainActivity;->cameraReady:Z
 
-    if-eqz v0, :cond_a
+    if-eqz v0, :cond_c
 
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->n7State:Lcom/prismraw/camera/MainActivity$N7State;
 
     sget-object v1, Lcom/prismraw/camera/MainActivity$N7State;->CAPTURING:Lcom/prismraw/camera/MainActivity$N7State;
 
-    if-ne v0, v1, :cond_5
+    if-ne v0, v1, :cond_6
 
     goto/16 :goto_2
 
     .line 766
-    :cond_5
+    :cond_6
     iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
 
     invoke-static {v0}, Lcom/prismraw/camera/MainActivity;->usesN7(I)Z
@@ -8054,13 +8051,13 @@
 
     const/4 v1, 0x0
 
-    if-eqz v0, :cond_6
+    if-eqz v0, :cond_8
 
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->n7State:Lcom/prismraw/camera/MainActivity$N7State;
 
     sget-object v2, Lcom/prismraw/camera/MainActivity$N7State;->ARMED:Lcom/prismraw/camera/MainActivity$N7State;
 
-    if-ne v0, v2, :cond_6
+    if-ne v0, v2, :cond_8
 
     .line 767
     sget-object v0, Lcom/prismraw/camera/MainActivity$N7State;->CAPTURING:Lcom/prismraw/camera/MainActivity$N7State;
@@ -8098,6 +8095,19 @@
     move-result v4
 
     .line 770
+    iget v5, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
+
+    invoke-static {v5}, Lcom/prismraw/camera/NightNet;->isNight(I)Z
+
+    move-result v5
+
+    iput-boolean v5, v0, Lcom/prismraw/camera/CameraEngine;->night602:Z
+
+    if-eqz v5, :cond_7
+
+    const/4 v1, 0x0
+
+    :cond_7
     invoke-virtual {v0, v2, v3, v1, v4}, Lcom/prismraw/camera/CameraEngine;->captureN7(JZI)V
 
     .line 772
@@ -8107,7 +8117,7 @@
     return-void
 
     .line 775
-    :cond_6
+    :cond_8
     invoke-direct {p0, p1}, Lcom/prismraw/camera/MainActivity;->shutterFeedback(Landroid/view/View;)V
 
     .line 776
@@ -8115,7 +8125,7 @@
 
     const/16 v0, 0x9
 
-    if-ne p1, v0, :cond_7
+    if-ne p1, v0, :cond_9
 
     iget-object p1, p0, Lcom/prismraw/camera/MainActivity;->engine:Lcom/prismraw/camera/CameraEngine;
 
@@ -8126,7 +8136,7 @@
     goto :goto_1
 
     .line 778
-    :cond_7
+    :cond_9
     invoke-direct {p0}, Lcom/prismraw/camera/MainActivity;->activeSingleStyle()I
 
     move-result p1
@@ -8136,14 +8146,14 @@
 
     move-result-object v0
 
-    if-eqz v0, :cond_9
+    if-eqz v0, :cond_b
 
     .line 780
     invoke-static {p0}, Lcom/prismraw/camera/InstantService;->busy(Landroid/content/Context;)Z
 
     move-result v0
 
-    if-eqz v0, :cond_8
+    if-eqz v0, :cond_a
 
     .line 781
     const-string p1, "\u4e00\u77ac\u6b63\u5728\u5904\u7406"
@@ -8158,7 +8168,7 @@
     return-void
 
     .line 784
-    :cond_8
+    :cond_a
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->instantExposure:Lcom/prismraw/camera/InstantExposurePreview;
 
     iget-object v1, p0, Lcom/prismraw/camera/MainActivity;->preview:Landroid/view/TextureView;
@@ -8166,7 +8176,7 @@
     invoke-virtual {v0, v1}, Lcom/prismraw/camera/InstantExposurePreview;->capture(Landroid/view/TextureView;)V
 
     .line 786
-    :cond_9
+    :cond_b
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->engine:Lcom/prismraw/camera/CameraEngine;
 
     new-instance v1, Lcom/prismraw/camera/CaptureStyles$Shot;
@@ -8186,7 +8196,7 @@
     return-void
 
     .line 765
-    :cond_a
+    :cond_c
     :goto_2
     return-void
 .end method
@@ -9327,6 +9337,13 @@
     .line 1048
     iget v0, p0, Lcom/prismraw/camera/MainActivity;->captureMode:I
 
+    const/16 v1, 0xb
+
+    if-ne v0, v1, :cond_0
+
+    nop
+
+    :cond_0
     invoke-static {v0}, Lcom/prismraw/camera/MainActivity;->captureModeLabel(I)Ljava/lang/String;
 
     move-result-object v0
@@ -9338,7 +9355,13 @@
 
     invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
 
-    invoke-virtual {v2, v0}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+    const/4 v3, 0x2
+
+    invoke-virtual {v1, v3}, Landroid/widget/Button;->setMaxLines(I)V
+
+    move-object v3, v0
+
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v2
 
@@ -9395,7 +9418,7 @@
     .line 811
     const-string v0, "\u65e0\u6ee4\u955c"
 
-    goto :goto_1
+    goto :goto_0
 
     .line 810
     :sswitch_0
@@ -9409,26 +9432,8 @@
 
     move-result-object v0
 
-    const-string v1, "classic"
-
-    invoke-static {p0}, Lcom/prismraw/camera/CaptureStyles;->jtlProfile(Landroid/app/Activity;)Ljava/lang/String;
-
-    move-result-object v2
-
-    invoke-virtual {v1, v2}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
-
-    move-result v1
-
-    if-eqz v1, :cond_0
-
-    const-string v1, "\u7ecf\u5178"
-
-    goto :goto_0
-
-    :cond_0
     const-string v1, "\u751f\u52a8"
 
-    :goto_0
     invoke-virtual {v0, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
     move-result-object v0
@@ -9437,13 +9442,13 @@
 
     move-result-object v0
 
-    goto :goto_1
+    goto :goto_0
 
     .line 809
     :sswitch_1
     const-string v0, "\u7eff\u8272\u9ed1\u767d"
 
-    goto :goto_1
+    goto :goto_0
 
     .line 808
     :sswitch_2
@@ -9454,7 +9459,7 @@
     aget-object v0, v0, v1
 
     .line 813
-    :goto_1
+    :goto_0
     iget-object v1, p0, Lcom/prismraw/camera/MainActivity;->styleKey:Landroid/widget/Button;
 
     new-instance v2, Ljava/lang/StringBuilder;
@@ -9502,8 +9507,6 @@
 
     .line 815
     return-void
-
-    nop
 
     :sswitch_data_0
     .sparse-switch
@@ -10418,7 +10421,7 @@
     if-eqz v0, :cond_0
 
     .line 664
-    const-string v0, "JSR N7 \u52a0\u901f\u8bca\u65ad"
+    const-string v0, "JSR \u52a0\u901f\u8bca\u65ad"
 
     invoke-direct {p0}, Lcom/prismraw/camera/MainActivity;->n7FallbackMessage()Ljava/lang/String;
 
@@ -10594,7 +10597,7 @@
 
     iget-object p2, p2, Lcom/prismraw/camera/CameraEngine;->lensDiagnostics:Ljava/lang/String;
 
-    const-string v0, "JCam 10.1 \u955c\u5934\u8bca\u65ad"
+    const-string v0, "JCam 11.3 \u955c\u5934\u8bca\u65ad"
 
     invoke-static {v0, p2}, Landroid/content/ClipData;->newPlainText(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;
 
@@ -10807,7 +10810,7 @@
 
     move-result v0
 
-    if-nez v0, :cond_4
+    if-nez v0, :cond_7
 
     invoke-virtual {p0}, Lcom/prismraw/camera/MainActivity;->isDestroyed()Z
 
@@ -10832,25 +10835,52 @@
 
     .line 716
     :goto_0
-    if-nez p2, :cond_2
+    if-nez p2, :cond_5
 
-    const-string v0, "N7 \u00b7 \u7b5b\u9009\u4e0e\u914d\u51c6"
+    const/4 v1, -0x1
+
+    if-ne p1, v1, :cond_2
+
+    const-string v0, "JSR \u00b7 \u6b63\u5728\u51c6\u5907\u63a8\u7406\u5f15\u64ce"
 
     goto :goto_1
 
     :cond_2
-    if-lt p1, p2, :cond_3
+    const/4 v1, -0x2
 
-    const-string v0, "N7 \u00b7 \u6b63\u5728\u4fdd\u5b58\u5408\u6210\u56fe"
+    if-ne p1, v1, :cond_3
+
+    const-string v0, "JSR \u00b7 \u914d\u51c6\u4e0e\u4f30\u566a"
 
     goto :goto_1
 
     :cond_3
+    const/4 v1, -0x3
+
+    if-ne p1, v1, :cond_4
+
+    const-string v0, "JSR \u00b7 \u6b63\u5728\u51c6\u5907\u91cd\u5efa"
+
+    goto :goto_1
+
+    :cond_4
+    const-string v0, "JSR \u00b7 RAW \u89e3\u7801\u4e0e\u914d\u51c6"
+
+    goto :goto_1
+
+    :cond_5
+    if-lt p1, p2, :cond_6
+
+    const-string v0, "JSR \u00b7 \u6b63\u5728\u4fdd\u5b58\u5408\u6210\u56fe"
+
+    goto :goto_1
+
+    :cond_6
     new-instance v1, Ljava/lang/StringBuilder;
 
     invoke-direct {v1}, Ljava/lang/StringBuilder;-><init>()V
 
-    const-string v2, "N7 \u00b7 "
+    const-string v2, "JSR \u00b7 "
 
     invoke-virtual {v1, v2}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
 
@@ -10878,7 +10908,7 @@
     return-void
 
     .line 714
-    :cond_4
+    :cond_7
     :goto_2
     return-void
 .end method
@@ -11502,6 +11532,8 @@
 .method protected onPause()V
     .locals 3
 
+    invoke-static {p0}, Lcom/prismraw/camera/FirstRun;->detach(Landroid/app/Activity;)V
+
     iget-object v0, p0, Lcom/prismraw/camera/MainActivity;->cameraLaunchRecovery:Lcom/prismraw/camera/CameraSafeMode;
 
     if-eqz v0, :cond_0
@@ -11644,7 +11676,7 @@
 
     move-result-object p1
 
-    const-string p2, "\u5141\u8bb8 JCam 10.1 \u4f7f\u7528\u76f8\u673a\u53d6\u666f\u548c\u4fdd\u5b58\u539f\u59cb DNG\u3002\u4f60\u4e5f\u53ef\u4ee5\u5728\u7167\u7247\u9875\u5bfc\u5165\u5df2\u6709 DNG\u3002"
+    const-string p2, "\u5141\u8bb8 JCam 11.3 \u4f7f\u7528\u76f8\u673a\u53d6\u666f\u548c\u4fdd\u5b58\u539f\u59cb DNG\u3002\u4f60\u4e5f\u53ef\u4ee5\u5728\u7167\u7247\u9875\u5bfc\u5165\u5df2\u6709 DNG\u3002"
 
     invoke-virtual {p1, p2}, Landroid/app/AlertDialog$Builder;->setMessage(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;
 
@@ -11707,6 +11739,8 @@
     const/4 v0, 0x1
 
     iput-boolean v0, p0, Lcom/prismraw/camera/MainActivity;->resumed:Z
+
+    invoke-static {p0}, Lcom/prismraw/camera/FirstRun;->attach(Landroid/app/Activity;)V
 
     invoke-direct {p0}, Lcom/prismraw/camera/MainActivity;->showN7Fallback()V
 

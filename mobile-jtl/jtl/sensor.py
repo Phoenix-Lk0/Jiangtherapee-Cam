@@ -15,14 +15,14 @@ GRBG=np.array([[1,0],[2,1]])
 @lru_cache(maxsize=1)
 def network():
     options=ort.SessionOptions();options.intra_op_num_threads=min(4,os.cpu_count() or 1);options.inter_op_num_threads=1;options.add_session_config_entry('session.intra_op.allow_spinning','0')
-    return ort.InferenceSession(str(Path(__file__).resolve().parent/'assets/bayer.onnx'),options,providers=['CPUExecutionProvider'])
+    return ort.InferenceSession(str(Path(__file__).resolve().parent/'assets/bayer-grbg.onnx'),options,providers=['CPUExecutionProvider'])
 
 def demosaic(plane,pattern,gain,cancelled,core=384,progress=None,speed=None):
     height,width=plane.shape;halo=36 if speed else 48
     dy,dx=next((row,col) for row in range(2) for col in range(2) if np.array_equal(np.roll(pattern,(row,col),(0,1)),GRBG))
     canonical=np.pad(plane,((dy,dy+height%2),(dx,dx+width%2)),mode='reflect')
     padded=np.pad(canonical,halo,mode='reflect');del canonical
-    model_path=Path(__file__).resolve().parent/'assets/bayer.onnx'
+    model_path=Path(__file__).resolve().parent/'assets/bayer-grbg.onnx'
     rows,cols=np.subtract(padded.shape,2*halo);image=np.empty((rows,cols,3),'f');count=0;total=((rows+core-1)//core)*((cols+core-1)//core)
     for top in range(0,rows,core):
         for left in range(0,cols,core):
@@ -32,7 +32,7 @@ def demosaic(plane,pattern,gain,cancelled,core=384,progress=None,speed=None):
             for row in range(2):
                 for col in range(2):sparse[0,GRBG[row,col],row:hh:2,col:ww:2]=block[row::2,col::2]
             inputs={'mosaic':sparse};result=speed.run(model_path,inputs) if speed else None
-            if result is None:result=network().run(None,inputs)[0]
+            if result is None:result=network().run(["rgb"],inputs)[0]
             result=result[0,:,halo:hh-halo,halo:ww-halo].transpose(1,2,0)
             rgb=np.maximum(result,0)**2.2*gain;image[top:top+rgb.shape[0],left:left+rgb.shape[1]]=rgb;count+=1
             if progress:progress(count,total)

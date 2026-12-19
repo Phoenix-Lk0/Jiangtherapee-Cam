@@ -79,6 +79,7 @@ final class N7Htp {
         N7Htp engine = new N7Htp(context.getApplicationContext());
         long opening = SystemClock.elapsedRealtime();
         engine.prior = engine.open("prior", 0, new StringBuilder(), "重建网络");
+        FirstRun.frame();
         try {
             engine.frame = engine.open("frame", 0, new StringBuilder(), "FrameCheck");
         } catch (Exception | LinkageError | OutOfMemoryError error) {
@@ -87,14 +88,28 @@ final class N7Htp {
         }
         // SM8850 QNN 2.41 writes the large binaries on delegate teardown. Limit
         // this to one slow HTP initialization per process and keep warm sessions.
-        engine.flushOnIdle = !attemptedCacheFlush && Build.VERSION.SDK_INT >= 31
-                && "SM8850".equalsIgnoreCase(Build.SOC_MODEL)
+        engine.flushOnIdle = !attemptedCacheFlush
                 && engine.prior.backend == Backend.HTP && engine.frame.backend == Backend.HTP
                 && SystemClock.elapsedRealtime() - opening >= 3000;
         active = engine;
         return engine;
     }
 
+    // A newly compiled graph may only be saved on delegate close. Drain both on
+    // the owning thread before reporting readiness. Verify by reopening for capture.
+    static String prepareLaunch(Context app) throws Exception {
+        return onInference(() -> {
+            N7Htp engine=get(app);
+            if(engine.flushOnIdle && engine.jobs==0){
+                attemptedCacheFlush=true;
+                active=null;
+                try {engine.frame.close();} finally {engine.prior.close();}
+                Log.i(TAG,"Startup HTP cache flushed");
+                engine=get(app);
+            }
+            return engine.backend();
+        });
+    }
     private final Backend[] backends;
 
     private final boolean mediatek;
@@ -292,24 +307,23 @@ final class N7Htp {
     }
 
     // Contexts are deterministic results of two independent builds on this exact firmware.
-    // Never replace an existing user cache. Publish the six files together into a new directory.
+    // Never replace an existing user cache. Only FrameCheck is unchanged. Generate the new Prior on device.
     private static final String[][] NEZHA_FILES = {
             {"n7-frame-f258c11f33a3cb173552063ebd438ad9ca4e8cd7de28909d452b258acc4f40d02.41.0_14126880287209887405.bin","890e81395dfeb569578c1b88fdd647473b81cc95e6e422d4b297e483b940a908"},
             {"n7-frame-f258c11f33a3cb173552063ebd438ad9ca4e8cd7de28909d452b258acc4f40d02.41.0_16053014849092769907.bin","7a6792dcf05c598165356cefadfcdaa24d4af110b0ee57b86a049c1c26096243"},
-            {"n7-prior-023684a9b685b77e8610471945f11e60db1d3903d719e93fe9bb0d996680022b2.41.0_2470853380352815992.bin","890e81395dfeb569578c1b88fdd647473b81cc95e6e422d4b297e483b940a908"},
-            {"n7-prior-023684a9b685b77e8610471945f11e60db1d3903d719e93fe9bb0d996680022b2.41.0_4032989128076547151.bin","9cb22b47eb7a3eda75d75c95fc37126648cbacb5bbd542260c95948aa7bb4eb3"},
-            {"qnn_binary_13319953670194489352.bin","dd54423340849bef6884844243ca3a3a859825d87d40c6b28e131a134493e601"},
             {"qnn_binary_5345112681886111966.bin","f0798adfdddcd9f2f9daa30100706792b35044661efbad83d3722b509a3a3a70"}
     };
     private static boolean rejectSeed;
     private static final String NEZHA_ID = "Xiaomi/nezha/nezha:16/BP2A.250605.031.A3/OS3.0.312.0.WPACNXM:user/release-keys";
 
     private static File bundled(Context context, String token) {
-        if(rejectSeed || Build.VERSION.SDK_INT<31 || !"SM8850".equals(Build.SOC_MODEL)
+        if(rejectSeed)return null;
+        File bundled=JCamSeed.select(context,token);
+        if(bundled!=null)return bundled;
+        if(Build.VERSION.SDK_INT<31 || !"SM8850".equals(Build.SOC_MODEL)
                 || !"25128PNA1C".equals(Build.MODEL) || !NEZHA_ID.equals(Build.FINGERPRINT))return null;
-        if(!NEZHA_FILES[0][0].startsWith(token+"2.41.0_") &&
-           !NEZHA_FILES[2][0].startsWith(token+"2.41.0_"))return null;
-        File root=context.getCodeCacheDir(), dst=new File(root,"n7v5-nezha-312-241-197000");
+        if(!NEZHA_FILES[0][0].startsWith(token+"2.41.0_"))return null;
+        File root=context.getCodeCacheDir(), dst=new File(root,"n7v5-nezha-312-241-frame-f258c11f33a3");
         File tmp=null;
         try {
             if(!dst.isDirectory()){
@@ -391,7 +405,7 @@ final class N7Htp {
             options.setHtpPerformanceMode(QnnDelegate.Options.HtpPerformanceMode.HTP_PERFORMANCE_BURST);
             options.setHtpUseConvHmx(QnnDelegate.Options.HtpUseConvHmx.HTP_CONV_HMX_ON);
             options.setLogLevel(QnnDelegate.Options.LogLevel.LOG_LEVEL_ERROR);
-            File cache = new File(context.getCodeCacheDir(), "n7v5-htp");
+            File cache = new File(context.getCodeCacheDir(), ("prior".equals(name) ? "n7v5-htp-607f97f9b308" : "n7v5-htp") + "-" + Build.FINGERPRINT.hashCode());
             File seed=null;
             if (cache.isDirectory() || cache.mkdirs()) {
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");

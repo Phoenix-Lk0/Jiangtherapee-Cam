@@ -16,7 +16,14 @@ def get_available_providers():return ['CPUExecutionProvider']
 class SessionOptions:
     def add_session_config_entry(self,*args):pass
 class RunOptions:
-    terminate=False
+    check_cancel = None
+    _terminate = False
+    @property
+    def terminate(self):
+        return self._terminate or (self.check_cancel is not None and self.check_cancel())
+    @terminate.setter
+    def terminate(self, value):
+        self._terminate = value
 class InferenceSession:
     def __init__(self,path,options=None,providers=None):
         self.key=Path(path).stem;self.handle=lib.jtl_open(os.fsencode(path))
